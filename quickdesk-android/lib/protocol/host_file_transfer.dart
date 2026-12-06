@@ -16,6 +16,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import '../host/host_file_picker.dart';
 import '../util/diag_log.dart';
 import 'file_transfer.dart';
 
@@ -228,14 +229,28 @@ class HostFileTransferManager {
     }
     state.serving = true;
     _log('request_transfer label=${state.label}');
+    // 选择文件时会停在系统 UI 上等待用户操作，期间不能按传输空闲超时关闭
+    // 通道；选择结束后再恢复计时（原生侧另有 120s 超时兜底，不会无限等）。
+    state.idleTimer?.cancel();
+    state.idleTimer = null;
     final String? path;
+    _log('pick start label=${state.label}');
     try {
       path = await pickOutgoing();
+    } on HostFilePickerException catch (error) {
+      _log('pick failed label=${state.label} code=${error.code} message=${error.message}');
+      await _send(state, encodeFtError(1));
+      _finish(state, error.message, closeChannel: true);
+      return;
     } catch (error) {
+      _log('pick failed label=${state.label} error=$error');
       await _send(state, encodeFtError(1));
       _finish(state, 'File picker failed: $error', closeChannel: true);
       return;
+    } finally {
+      if (!state.done) _touch(state);
     }
+    _log('pick result label=${state.label} path=${path ?? 'null'}');
     if (state.done) return;
     if (path == null || path.isEmpty) {
       _log('download cancelled by local user label=${state.label}');

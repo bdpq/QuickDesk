@@ -9,7 +9,6 @@ library;
 import 'dart:async';
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -19,7 +18,9 @@ import '../l10n/app_strings.dart';
 import '../protocol/auth/spake2.dart' as spake2;
 import '../protocol/host_file_transfer.dart';
 import '../protocol/host_session.dart';
+import '../util/received_file.dart';
 import 'host_credential_store.dart';
+import 'host_file_picker.dart';
 import 'input_injector.dart';
 import 'screen_capture.dart';
 
@@ -117,26 +118,27 @@ class HostController {
   // ==================== 被控端文件传输 ====================
 
   /// 控制端上传完成：先把暂存文件落到 app 私有外部目录（保证一定能写），
-  /// 再尝试通过 MediaStore 发布一份到系统「下载/QuickDesk」，让用户能直接
-  /// 在文件管理器里看到。Android 10 以下没有 MediaStore.Downloads，保持
-  /// 私有目录路径即可。
+  /// 再尝试通过 MediaStore 发布到系统「下载/QuickDesk」。发布成功即删除
+  /// 私有副本（用户看不到且占双份空间）；发布失败保留私有副本兜底。
+  /// Android 10 以下没有 MediaStore.Downloads，保持私有目录路径即可。
   Future<String> _publishReceivedFile(String filename, File staged) async {
-    final dir = await _receivedDir();
-    final target = await _uniqueTarget(dir, filename);
-    await staged.copy(target);
-    try {
-      final publicPath = await _fileStoreChannel.invokeMethod<String>(
+    return publishReceivedFile(
+      filename: filename,
+      staged: staged,
+      preparePrivate: (name, source) async {
+        final dir = await _receivedDir();
+        final target = await _uniqueTarget(dir, name);
+        await source.copy(target);
+        return File(target);
+      },
+      publishPublic: (name, privateCopy) => _fileStoreChannel.invokeMethod<String>(
         'publishToDownloads',
         {
-          'sourcePath': target,
-          'displayName': target.split(Platform.pathSeparator).last,
+          'sourcePath': privateCopy.path,
+          'displayName': privateCopy.path.split(Platform.pathSeparator).last,
         },
-      );
-      if (publicPath != null && publicPath.isNotEmpty) return publicPath;
-    } catch (_) {
-      // MediaStore 不可用时不影响已经落盘的私有副本。
-    }
-    return target;
+      ),
+    );
   }
 
   Future<Directory> _receivedDir() async {
@@ -170,16 +172,8 @@ class HostController {
   }
 
   /// 控制端请求下载：在本机弹文件选择器（被控画面上可直接操作）。
-  Future<String?> _pickOutgoingFile() async {
-    final result = await FilePicker.platform.pickFiles(
-      type: FileType.any,
-      allowMultiple: false,
-      withData: false,
-    );
-    final files = result?.files;
-    if (files == null || files.isEmpty) return null;
-    return files.single.path;
-  }
+  /// 失败时抛 [HostFilePickerException]，其 message 可直接展示给用户。
+  Future<String?> _pickOutgoingFile() => HostFilePickerChannel.pickFile();
 
   void _emitFileEvent(HostFileEvent event) {
     if (!_disposed && !_fileEventCtrl.isClosed) _fileEventCtrl.add(event);

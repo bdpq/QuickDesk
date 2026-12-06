@@ -77,12 +77,15 @@ void main() {
     return file;
   }
 
-  FileTransferManager manager(List<FakeFileChannel> channels) {
+  FileTransferManager manager(
+    List<FakeFileChannel> channels, {
+    DownloadPublisher? downloadPublisher,
+  }) {
     final value = FileTransferManager.withChannelFactory((_) async {
       final channel = FakeFileChannel();
       channels.add(channel);
       return channel;
-    });
+    }, downloadPublisher: downloadPublisher);
     managers.add(value);
     return value;
   }
@@ -224,6 +227,58 @@ void main() {
     expect(await File(task.savedPath!).readAsBytes(), [1, 2, 3]);
     expect(await original.readAsBytes(), [7, 7, 7, 7]);
     expect(channel.sent.any((message) => field(message) == 4), isTrue);
+  });
+
+  Future<FileTransferTask> runDownload(
+    FileTransferManager queue,
+    List<FakeFileChannel> channels, {
+    String name = 'report.pdf',
+  }) async {
+    queue.enqueueDownload(dir.path);
+    await waitUntil(() => channels.isNotEmpty && channels.first.sent.isNotEmpty);
+    final channel = channels.first;
+    channel.reply(metadata(name, 3));
+    channel.reply(payload([1, 2, 3]));
+    channel.reply(emptyField(3));
+    await waitUntil(() => queue.tasks.single.finished);
+    return queue.tasks.single;
+  }
+
+  test('download publishes to public path when publisher succeeds', () async {
+    final channels = <FakeFileChannel>[];
+    String? publishedName;
+    File? publishedFile;
+    final queue = manager(channels, downloadPublisher: (name, staged) async {
+      publishedName = name;
+      publishedFile = staged;
+      return '/sdcard/Download/QuickDesk/$name';
+    });
+    final task = await runDownload(queue, channels);
+    expect(task.status, FileTransferStatus.completed);
+    expect(task.savedPath, '/sdcard/Download/QuickDesk/report.pdf');
+    expect(publishedName, 'report.pdf');
+    expect(await publishedFile!.readAsBytes(), [1, 2, 3]);
+  });
+
+  test('download falls back to private path when publisher returns null', () async {
+    final channels = <FakeFileChannel>[];
+    final queue = manager(channels, downloadPublisher: (_, __) async => null);
+    final task = await runDownload(queue, channels);
+    expect(task.status, FileTransferStatus.completed);
+    expect(task.savedPath, startsWith(dir.path));
+    expect(await File(task.savedPath!).readAsBytes(), [1, 2, 3]);
+  });
+
+  test('download stays successful when publisher throws', () async {
+    final channels = <FakeFileChannel>[];
+    final queue = manager(channels, downloadPublisher: (_, __) async {
+      throw StateError('MediaStore unavailable');
+    });
+    final task = await runDownload(queue, channels);
+    expect(task.status, FileTransferStatus.completed);
+    expect(task.error, isNull);
+    expect(await File(task.savedPath!).readAsBytes(), [1, 2, 3]);
+    expect(channels.first.sent.any((message) => field(message) == 4), isTrue);
   });
 
   test('peer close during download success acknowledgement preserves committed file', () async {

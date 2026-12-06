@@ -22,6 +22,7 @@ import '../../l10n/app_strings.dart';
 import '../../protocol/client_session.dart';
 import '../../protocol/file_transfer.dart';
 import '../../protocol/proto/protobuf_messages.dart';
+import '../../util/public_download.dart';
 import '../clipboard_sync.dart';
 import '../connection_store.dart';
 import '../keycode_mapper.dart';
@@ -365,6 +366,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         final ch = _session.takePrecreatedFileChannel();
         return ch == null ? null : wrapRtcDataChannel(ch);
       },
+      // 下载完成后发布到公共 /sdcard/Download/QuickDesk；失败回退私有目录。
+      downloadPublisher: PublicDownloadPublisher.publish,
     );
   }
 
@@ -431,7 +434,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   Future<String> _downloadDir() async {
-    // App-specific external storage; this is not the public Downloads folder.
+    // 私有暂存目录：下载先落这里，完成后由 downloadPublisher 发布到公共
+    // /sdcard/Download/QuickDesk。此处仅作为 MediaStore 不可用时的兜底。
     try {
       final ext = await getExternalStorageDirectory();
       if (ext != null) {

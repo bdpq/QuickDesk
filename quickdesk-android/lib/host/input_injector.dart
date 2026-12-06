@@ -7,6 +7,7 @@ library;
 import 'package:flutter/services.dart';
 
 import '../protocol/host_input.dart';
+import '../util/diag_log.dart';
 
 class InputInjector {
   static const _channel = MethodChannel('quickdesk/input');
@@ -83,7 +84,7 @@ class InputInjector {
     try {
       switch (event.type) {
         case HostInputType.mouse:
-          await _channel.invokeMethod('injectMouse', {
+          final backend = await _channel.invokeMethod<String>('injectMouse', {
             'x': event.x ?? 0,
             'y': event.y ?? 0,
             'button': event.button ?? 0,
@@ -91,6 +92,14 @@ class InputInjector {
             'buttonDown': event.buttonDown == null ? -1 : (event.buttonDown! ? 1 : 0),
             'wheelDeltaY': event.wheelDeltaY ?? 0.0,
           });
+          if (event.buttonDown != null || (event.wheelDeltaY ?? 0) != 0) {
+            DiagLog.log(
+              'INPUT',
+              'mouse x=${event.x} y=${event.y} button=${event.button} '
+              'down=${event.buttonDown == null ? '-' : (event.buttonDown! ? 1 : 0)} '
+              'wheel=${event.wheelDeltaY} backend=$backend',
+            );
+          }
           break;
         case HostInputType.key:
           await _channel.invokeMethod('injectKey', {
@@ -102,8 +111,9 @@ class InputInjector {
           await _channel.invokeMethod('injectText', {'text': event.text ?? ''});
           break;
       }
-    } catch (_) {
-      // 单条注入失败不应中断会话
+    } catch (error) {
+      // 单条注入失败不应中断会话，但要留下诊断线索。
+      DiagLog.log('INPUT', 'inject failed: $error');
     }
   }
 }

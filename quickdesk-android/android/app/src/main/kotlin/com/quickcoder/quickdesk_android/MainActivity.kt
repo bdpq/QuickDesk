@@ -1,9 +1,15 @@
 package com.quickcoder.quickdesk_android
 
+import android.app.KeyguardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.hardware.display.DisplayManager
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.TextUtils
 import android.view.Display
@@ -12,20 +18,33 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import org.webrtc.PeerConnectionFactory
 import rikka.shizuku.Shizuku
+import java.io.File
 
 /**
- * 注册四个平台通道：
+ * 注册六个平台通道：
  *   quickdesk/screen_capture —— 屏幕采集前台服务的启停
  *   quickdesk/host_identity  —— Chromium SPAKE2 Host 证书（见 HostIdentity）
  *   quickdesk/input          —— 被控端输入注入（见 InputRouter）+ 权限引导
  *   quickdesk/webrtc_config  —— 注入 WebRTC field trials（被控端 playout-delay）
  *   quickdesk/file_store     —— 被控端接收文件发布到系统下载目录
+ *   quickdesk/file_picker    —— 被控端"下载文件"时挑选本地文件
  */
 class MainActivity : FlutterActivity() {
 
     private var inputChannel: MethodChannel? = null
     private var screenChannel: MethodChannel? = null
     private var displayManager: DisplayManager? = null
+
+    // 被控端"下载文件"选择结果：每次请求独立登记，避免插件静态状态卡死。
+    private var pendingPickResult: MethodChannel.Result? = null
+    private var pendingPickTimeout: Runnable? = null
+    private var pendingPickWatchdog: Runnable? = null
+    private var pendingPickResumeCheck: Runnable? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    // 本页是否可见。只有前台才能可靠弹出系统选择器：后台/锁屏时系统会拦截
+    // Activity 启动，选择页停在任务栈里永不返回——旧实现"无法选中"的根因。
+    private var activityResumed = false
 
     // 屏幕旋转/分辨率变化 → 通知 Dart 重发 VideoLayout（被控端坐标系随之更新）
     private val displayListener = object : DisplayManager.DisplayListener {
@@ -139,6 +158,8 @@ class MainActivity : FlutterActivity() {
                 "publishToDownloads" -> {
                     val sourcePath = call.argument<String>("sourcePath")
                     val displayName = call.argument<String>("displayName")
+                    // null → 被控端沿用 Download/QuickDesk；"" → 主控端下载到 Download 根目录
+                    val subDir = call.argument<String>("subDir")
                     if (sourcePath.isNullOrEmpty() || displayName.isNullOrEmpty()) {
                         result.success(null)
                     } else {
@@ -148,6 +169,7 @@ class MainActivity : FlutterActivity() {
                                     applicationContext,
                                     sourcePath,
                                     displayName,
+                                    subDir,
                                 )
                             } catch (_: Throwable) {
                                 null
@@ -156,6 +178,14 @@ class MainActivity : FlutterActivity() {
                         }, "quickdesk-file-store").start()
                     }
                 }
+                else -> result.notImplemented()
+            }
+        }
+
+        val filePickerCh = MethodChannel(messenger, CHANNEL_FILE_PICKER)
+        filePickerCh.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "pickFile" -> requestPickFile(result)
                 else -> result.notImplemented()
             }
         }
@@ -224,6 +254,208 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    /**
+     * 处理被控端发起的"挑选本地文件"请求。
+     *
+     * 前台检查是必要的前置条件：Android 会拦截后台 Activity 启动，锁屏时也
+     * 无法展示选择页。此时若仍然 launch，选择页会停留在后台任务栈且永远不
+     * 返回结果——正是旧实现"无法选中"的根因。直接返回明确错误，由 Dart 层
+     * 提示用户先把 QuickDesk 切到前台并解锁。
+     */
+    /**
+     * 选文件链路的原生诊断日志。
+     *
+     * vivo 等 ROM 会屏蔽 logcat，这里同时写入应用私有文件，可用以下命令读取：
+     * `adb shell run-as com.quickcoder.quickdesk_android.dev cat files/quickdesk_pick.log`
+     */
+    private fun pickTrace(message: String) {
+        try {
+            val file = File(filesDir, "quickdesk_pick.log")
+            if (file.length() > 256 * 1024) file.writeText("")
+            file.appendText("${System.currentTimeMillis()} $message\n")
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 记录前台/亮屏/锁屏状态，用于判断系统为何拦截选择页启动。 */
+    private fun pickEnvironment(): String {
+        val interactive = try {
+            (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive
+        } catch (_: Throwable) {
+            null
+        }
+        val keyguardLocked = try {
+            (getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked
+        } catch (_: Throwable) {
+            null
+        }
+        return "resumed=$activityResumed focus=${hasWindowFocus()} " +
+            "interactive=$interactive keyguardLocked=$keyguardLocked"
+    }
+
+    private fun requestPickFile(result: MethodChannel.Result) {
+        pickTrace("request pending=${pendingPickResult != null} ${pickEnvironment()}")
+        if (pendingPickResult != null) {
+            pickTrace("reject already_active")
+            result.error("already_active", "上一次文件选择仍在等待结果", null)
+            return
+        }
+        if (!activityResumed) {
+            pickTrace("reject not_foreground ${pickEnvironment()}")
+            result.error("not_foreground", "手机端 QuickDesk 不在前台或已锁屏", null)
+            return
+        }
+        pendingPickResult = result
+        val timeout = Runnable {
+            val pending = pendingPickResult ?: return@Runnable
+            pickTrace("timeout ${pickEnvironment()}")
+            clearPendingPick()
+            pending.error("timeout", "选择文件超时", null)
+        }
+        pendingPickTimeout = timeout
+        mainHandler.postDelayed(timeout, PICK_TIMEOUT_MS)
+        // 启动看门狗：若 3 秒后本页仍持有焦点，说明选择页被系统静默拦截
+        // （后台/锁屏启动限制），立即返回明确错误，避免用户面对无限等待。
+        val watchdog = Runnable {
+            val pending = pendingPickResult ?: return@Runnable
+            if (activityResumed && hasWindowFocus()) {
+                pickTrace("picker not shown ${pickEnvironment()}")
+                clearPendingPick()
+                pending.error(
+                    "picker_blocked",
+                    "无法弹出系统文件选择器，请解锁手机并将 QuickDesk 切到前台后重试",
+                    null,
+                )
+            }
+        }
+        pendingPickWatchdog = watchdog
+        mainHandler.postDelayed(watchdog, PICK_LAUNCH_CHECK_MS)
+        try {
+            // 用 ACTION_OPEN_DOCUMENT（SAF 文档浏览）而非 GET_CONTENT：
+            // 前者会展示完整的文件夹层级，可在 Download/内部存储等目录里浏览；
+            // GET_CONTENT 在部分 ROM 上默认停在“最近/云端”，不方便选文件夹里的文件。
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+            startActivityForResult(intent, REQUEST_PICK_FILE)
+            pickTrace("launched ${pickEnvironment()}")
+        } catch (error: Throwable) {
+            pickTrace("launch failed: $error")
+            clearPendingPick()
+            result.error(
+                "launch_failed",
+                error.message ?: error.javaClass.simpleName,
+                null,
+            )
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        activityResumed = true
+        pickTrace("onResume ${pickEnvironment()}")
+        // 选择页关闭时正常情况下先回调 onActivityResult、再 onResume。若本页
+        // 恢复后挂起请求仍在（个别 ROM 直接恢复页面而不回调结果），延迟确认
+        // 后主动清理，否则后续每次请求都会永远收到 already_active。
+        if (pendingPickResult != null) {
+            val check = Runnable {
+                val pending = pendingPickResult ?: return@Runnable
+                pickTrace("pending not resolved after resume ${pickEnvironment()}")
+                clearPendingPick()
+                pending.error("picker_closed", "文件选择已关闭，请重试", null)
+            }
+            pendingPickResumeCheck?.let { mainHandler.removeCallbacks(it) }
+            pendingPickResumeCheck = check
+            mainHandler.postDelayed(check, PICK_RESULT_GRACE_MS)
+        }
+    }
+
+    override fun onPause() {
+        pickTrace("onPause ${pickEnvironment()}")
+        activityResumed = false
+        super.onPause()
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQUEST_PICK_FILE) {
+            pickTrace("result code=$resultCode data=${data?.data}")
+            val uri = if (resultCode == android.app.Activity.RESULT_OK) data?.data else null
+            handlePickedUri(uri)
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    private fun handlePickedUri(uri: Uri?) {
+        val pending = pendingPickResult
+        pickTrace("handlePicked pending=${pending != null} uri=$uri")
+        if (pending == null) return
+        clearPendingPick()
+        if (uri == null) {
+            pending.success(null) // 用户取消
+            return
+        }
+        Thread({
+            val path = try {
+                copyPickedFileToCache(uri)
+            } catch (error: Throwable) {
+                pickTrace("copy failed: $error")
+                null
+            }
+            pickTrace("copied path=$path")
+            runOnUiThread {
+                if (path == null) {
+                    pending.error("copy_failed", "无法读取所选文件", null)
+                } else {
+                    pending.success(path)
+                }
+            }
+        }, "quickdesk-file-pick").start()
+    }
+
+    private fun clearPendingPick() {
+        pendingPickResult = null
+        pendingPickTimeout?.let { mainHandler.removeCallbacks(it) }
+        pendingPickTimeout = null
+        pendingPickWatchdog?.let { mainHandler.removeCallbacks(it) }
+        pendingPickWatchdog = null
+        pendingPickResumeCheck?.let { mainHandler.removeCallbacks(it) }
+        pendingPickResumeCheck = null
+    }
+
+    /** 把 SAF 返回的 content:// 复制到 cache，供 Dart 侧按普通文件路径读取。 */
+    private fun copyPickedFileToCache(uri: Uri): String? {
+        val dir = File(cacheDir, "host_pick").apply { mkdirs() }
+        // 每次选择前清掉上一次的副本，避免缓存无限增长。
+        dir.listFiles()?.forEach { file -> runCatching { file.delete() } }
+        val displayName = queryDisplayName(uri) ?: "picked_${System.currentTimeMillis()}"
+        val safeName = displayName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        val target = File(dir, safeName)
+        contentResolver.openInputStream(uri)?.use { input ->
+            target.outputStream().use { output -> input.copyTo(output) }
+        } ?: return null
+        return target.absolutePath
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        return try {
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (index >= 0) cursor.getString(index) else null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     /** 真实屏幕像素尺寸（含旋转），供 flutter_webrtc 采集尺寸缺失时兜底。 */
     private fun realScreenSize(): Pair<Int, Int> {
         return try {
@@ -270,6 +502,10 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        pickTrace("onDestroy pending=${pendingPickResult != null}")
+        // Activity 销毁时立刻结算挂起的选择请求，避免 Dart 侧永久等待。
+        pendingPickResult?.error("activity_destroyed", "页面已关闭", null)
+        clearPendingPick()
         try {
             Shizuku.removeRequestPermissionResultListener(permissionListener)
         } catch (_: Throwable) {
@@ -287,6 +523,18 @@ class MainActivity : FlutterActivity() {
         private const val CHANNEL_INPUT = "quickdesk/input"
         private const val CHANNEL_WEBRTC_CONFIG = "quickdesk/webrtc_config"
         private const val CHANNEL_FILE_STORE = "quickdesk/file_store"
+        private const val CHANNEL_FILE_PICKER = "quickdesk/file_picker"
+
+        /** 选择文件的最长等待时间。Host 传输的空闲计时在此期间会暂停。 */
+        private const val PICK_TIMEOUT_MS = 120_000L
+
+        /** 启动后多久检查选择页是否真的出现（仍聚焦说明被系统拦截）。 */
+        private const val PICK_LAUNCH_CHECK_MS = 3_000L
+
+        /** onResume 后等待 onActivityResult 的宽限期，超时则视为结果丢失。 */
+        private const val PICK_RESULT_GRACE_MS = 1_000L
+
+        private const val REQUEST_PICK_FILE = 4701
 
         /**
          * 强制视频发送端把 playout-delay RTP 扩展写为 {0,0}，对齐 Chromium

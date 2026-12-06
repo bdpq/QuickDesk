@@ -230,6 +230,11 @@ class RtcFileTransferChannel implements FileTransferChannel {
   Future<void> close() => channel.close();
 }
 
+/// 下载落盘后的发布钩子：把私有暂存文件发布到公共「下载」目录，
+/// 返回用户可见的公共路径。返回 null 或抛错时回退到私有暂存路径，
+/// 不影响传输本身的成功判定。可注入以便单元测试覆盖落盘策略。
+typedef DownloadPublisher = Future<String?> Function(String filename, File staged);
+
 enum FileTransferStatus { queued, transferring, completed, cancelled, failed }
 
 class FileTransferTask {
@@ -280,6 +285,10 @@ class FileTransferManager extends ChangeNotifier {
 
   final Duration idleTimeout;
 
+  /// 下载完成后的公共目录发布器。缺省为空，行为与历史版本一致
+  /// （文件留在 [enqueueDownload] 传入的私有目录）。
+  final DownloadPublisher? downloadPublisher;
+
   /// 背压探测与单帧发送的 watchdog 时限。可注入以便单元测试覆盖
   /// flutter_webrtc 原生 MethodChannel 不返回时的挂起路径。
   final Duration probeTimeout;
@@ -292,7 +301,8 @@ class FileTransferManager extends ChangeNotifier {
 
   FileTransferManager(RTCPeerConnection Function() pcProvider,
       {void Function()? onChannelCreated,
-      Future<FileTransferChannel?> Function()? takePooledChannel})
+      Future<FileTransferChannel?> Function()? takePooledChannel,
+      DownloadPublisher? downloadPublisher})
       : this.withChannelFactory((label) async {
           final pc = pcProvider();
           DiagLog.log('FT.FACTORY',
@@ -307,7 +317,8 @@ class FileTransferManager extends ChangeNotifier {
         },
             pcProvider: pcProvider,
             onChannelCreated: onChannelCreated,
-            takePooledChannel: takePooledChannel);
+            takePooledChannel: takePooledChannel,
+            downloadPublisher: downloadPublisher);
 
   FileTransferManager.withChannelFactory(this._createChannel,
       {this.idleTimeout = const Duration(seconds: 60),
@@ -315,7 +326,8 @@ class FileTransferManager extends ChangeNotifier {
       this.sendTimeout = const Duration(seconds: 10),
       RTCPeerConnection Function()? pcProvider,
       this.onChannelCreated,
-      this.takePooledChannel})
+      this.takePooledChannel,
+      this.downloadPublisher})
       : _pcProvider = pcProvider;
 
   List<FileTransferTask> get tasks => List.unmodifiable(_tasks);
@@ -609,7 +621,20 @@ class FileTransferManager extends ChangeNotifier {
           final destination = '${staging!.path}${Platform.pathSeparator}${task.filename}';
           await File('${staging!.path}${Platform.pathSeparator}payload.part').rename(destination);
           if (getStopped()) return;
-          task.savedPath = destination;
+          // 发布到公共「下载」目录是可选增强：失败时文件仍安全落在私有
+          // 暂存目录，传输照常判定成功，不能被发布异常拖成失败或减少字节。
+          var saved = destination;
+          final publisher = downloadPublisher;
+          if (publisher != null) {
+            try {
+              final publicPath = await publisher(task.filename, File(destination));
+              if (publicPath != null && publicPath.isNotEmpty) saved = publicPath;
+            } catch (_) {
+              // Keep the private staging path as the fallback.
+            }
+          }
+          if (getStopped()) return;
+          task.savedPath = saved;
           // Download completion means our file is durable and finalized. The
           // peer may close immediately after receiving success; that must not
           // delete the committed file or relabel it as a failure.

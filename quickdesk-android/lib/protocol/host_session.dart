@@ -801,10 +801,24 @@ class _HostPeer implements HostClientConnection {
   }
 
   void _dispatchInput(EventMessage event) {
+    final mouseDown = event.mouseEvent?.buttonDown;
+    if (mouseDown != null) {
+      final m = event.mouseEvent!;
+      session._log(
+        'peer[$clientId] input mouse down=$mouseDown '
+        'x=${m.x} y=${m.y} button=${m.button}',
+      );
+    }
     if (_closing ||
         !_authenticated ||
         state != HostPeerState.connected ||
         session.state != HostSessionState.listening) {
+      if (mouseDown != null) {
+        session._log(
+          'peer[$clientId] input dropped: closing=$_closing '
+          'authenticated=$_authenticated peer=$state session=${session.state}',
+        );
+      }
       return;
     }
     final sink = session.onInput;
