@@ -10,23 +10,23 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/barry-ran/QuickDesk/actions/workflows/quickdesk-windows.yml">
-    <img src="https://github.com/barry-ran/QuickDesk/actions/workflows/quickdesk-windows.yml/badge.svg" alt="Windows Build">
+  <a href="https://github.com/bdpq/QuickDesk/actions/workflows/quickdesk-windows.yml">
+    <img src="https://github.com/bdpq/QuickDesk/actions/workflows/quickdesk-windows.yml/badge.svg" alt="Windows Build">
   </a>
-  <a href="https://github.com/barry-ran/QuickDesk/actions/workflows/quickdesk-macos.yml">
-    <img src="https://github.com/barry-ran/QuickDesk/actions/workflows/quickdesk-macos.yml/badge.svg" alt="macOS Build">
+  <a href="https://github.com/bdpq/QuickDesk/actions/workflows/quickdesk-macos.yml">
+    <img src="https://github.com/bdpq/QuickDesk/actions/workflows/quickdesk-macos.yml/badge.svg" alt="macOS Build">
   </a>
-  <a href="https://github.com/barry-ran/QuickDesk/releases">
-    <img src="https://img.shields.io/github/v/release/barry-ran/QuickDesk" alt="Release">
+  <a href="https://github.com/bdpq/QuickDesk/releases">
+    <img src="https://img.shields.io/github/v/release/bdpq/QuickDesk" alt="Release">
   </a>
-  <a href="https://github.com/barry-ran/QuickDesk/stargazers">
-    <img src="https://img.shields.io/github/stars/barry-ran/QuickDesk" alt="Stars">
+  <a href="https://github.com/bdpq/QuickDesk/stargazers">
+    <img src="https://img.shields.io/github/stars/bdpq/QuickDesk" alt="Stars">
   </a>
   <a href="https://gitcode.com/barry-ran/QuickDesk">
     <img src="https://gitcode.com/barry-ran/QuickDesk/star/badge.svg" alt="Stars">
   </a>
   <a href="LICENSE">
-    <img src="https://img.shields.io/github/license/barry-ran/QuickDesk" alt="License">
+    <img src="https://img.shields.io/github/license/bdpq/QuickDesk" alt="License">
   </a>
 </p>
 
@@ -35,10 +35,14 @@
 </p>
 
 <p align="center">
-  <a href="https://qm.qq.com/q/VON417Xdyo">QQ 交流群</a> | <a href="https://github.com/barry-ran/QuickDesk/issues">Issues</a> | <a href="https://github.com/barry-ran/QuickDesk/releases">下载</a>
+  <a href="https://qm.qq.com/q/VON417Xdyo">QQ 交流群</a> | <a href="https://github.com/bdpq/QuickDesk/issues">Issues</a> | <a href="https://github.com/bdpq/QuickDesk/releases">下载</a>
 </p>
 
 ---
+
+> **关于本 Fork**：维护于 [bdpq/QuickDesk](https://github.com/bdpq/QuickDesk)，基于 [barry-ran/QuickDesk](https://github.com/barry-ran/QuickDesk) 二次开发。
+> 新增 **Android 客户端**（可靠文件传输、可浏览文件夹的系统文档选择器、受限 ROM 输入修复）等增强。
+> 最新版本：**[v4.3.2.0](https://github.com/bdpq/QuickDesk/releases/tag/v4.3.2.0)** — 含 `QuickDesk-android-2020.apk` 与 `QuickDesk-win-x64-setup.exe`。
 
 QuickDesk 是**首款 AI 原生远程桌面** —— 一款开源免费的远程桌面软件，**内置 MCP (Model Context Protocol) Server**，让任何 AI Agent 都能看到和操控远程电脑。
 
@@ -241,12 +245,13 @@ graph TD
 
 ### 下载安装
 
-前往 [Releases](https://github.com/barry-ran/QuickDesk/releases) 下载最新版本：
+前往 [Releases](https://github.com/bdpq/QuickDesk/releases) 下载最新版本：
 
 | 平台 | 下载 |
 |------|------|
-| Windows x64 | [QuickDesk-win-x64-setup.exe](https://github.com/barry-ran/QuickDesk/releases/latest) |
-| macOS ARM64 | [QuickDesk-mac-arm64.dmg](https://github.com/barry-ran/QuickDesk/releases/latest) |
+| Windows x64 | [QuickDesk-win-x64-setup.exe](https://github.com/bdpq/QuickDesk/releases/latest) |
+| macOS ARM64 | [QuickDesk-mac-arm64.dmg](https://github.com/bdpq/QuickDesk/releases/latest) |
+| Android | [QuickDesk-android APK](https://github.com/bdpq/QuickDesk/releases/latest) |
 
 ### 使用方法
 
@@ -537,4 +542,4 @@ QuickDesk 自身代码基于 [MIT License](LICENSE) 开源，商用无忧。
 
 ## Star 历史
 
-[![Star History Chart](https://api.star-history.com/svg?repos=barry-ran/QuickDesk&type=Date)](https://star-history.com/#barry-ran/QuickDesk&Date)
+[![Star History Chart](https://api.star-history.com/svg?repos=bdpq/QuickDesk&type=Date)](https://star-history.com/#bdpq/QuickDesk&Date)
