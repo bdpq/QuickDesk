@@ -40,23 +40,66 @@ bool privateIp(String address) {
       bytes[0] == 192 && bytes[1] == 168;
 }
 
-bool localCandidate(String? value) {
+/// A direct candidate: host type with no reflexive base address. The address
+/// family is deliberately not restricted here, because a LAN session is just
+/// as local over IPv6 as over IPv4.
+bool directCandidate(String? value) {
   if (value == null || value.contains('\n') || value.contains('\r')) {
     return false;
   }
   final tokens = value.trim().split(RegExp(r'\s+'));
   return tokens.length >= 8 &&
       tokens[0].startsWith('candidate:') &&
-      privateIp(tokens[4]) &&
       tokens[6] == 'typ' &&
       tokens[7] == 'host' &&
       !tokens.contains('raddr');
 }
 
+final _ipv6 = RegExp(r'^[0-9a-fA-F]*:[0-9a-fA-F:.]+(?:(?:%|@)[0-9a-zA-Z]+)?$');
+
+bool _ipv6Address(String value) =>
+    value.contains(':') && _ipv6.hasMatch(value);
+
+/// Candidates this app may advertise or accept: anything direct whose address
+/// is a private IPv4 or an IPv6 address (global or link-local).
+bool localCandidate(String? value) {
+  if (!directCandidate(value)) return false;
+  final address = value!.trim().split(RegExp(r'\s+'))[4];
+  return privateIp(address) || _ipv6Address(address);
+}
+
+/// Host LAN mode validates every candidate embedded in an inbound SDP and
+/// silently rejects (BAD_REQUEST) the whole transport-info when any candidate
+/// is not a private IPv4 host candidate (e.g. libwebrtc embeds the IPv6
+/// loopback `::1` candidate once ICE gathering has started). Strip such
+/// lines from the answer SDP before signing/sending; private IPv4 candidates
+/// stay and trickle candidates continue to flow separately.
+String lanAnswerSdp(String sdp) {
+  final kept = <String>[];
+  for (final line in sdp.split('\n')) {
+    final trimmed = line.trim();
+    if (!trimmed.startsWith('a=candidate:')) {
+      kept.add(line);
+      continue;
+    }
+    final tokens = trimmed.split(RegExp(r'\s+'));
+    if (tokens.length >= 8 &&
+        tokens[6] == 'typ' &&
+        tokens[7] == 'host' &&
+        privateIp(tokens[4])) {
+      kept.add(line);
+    }
+  }
+  return kept.join('\n');
+}
+/// Whole-description check. Only the "no relay/reflexive candidate" invariant
+/// is enforced; rejecting a description because one candidate lives on another
+/// address family (or on a virtual adapter) used to abort otherwise workable
+/// sessions.
 bool localDescription(String value) =>
     const LineSplitter().convert(value).every((line) =>
         !line.trim().toLowerCase().startsWith('a=candidate:') ||
-        localCandidate(line.trim().substring(2)));
+        directCandidate(line.trim().substring(2)));
 
 String lanProof(String device, String nonce, String code) =>
     Hmac(sha256, utf8.encode(code))

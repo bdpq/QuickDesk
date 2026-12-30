@@ -38,9 +38,30 @@ void main() {
         localCandidate('candidate:1 1 UDP 0 10.0.0.1 25001 typ host'), isTrue);
     expect(localCandidate('candidate:1 1 UDP 0 10.0.0.1 25001 typ relay'),
         isFalse);
+    // Direct host candidates are accepted regardless of address family: a LAN
+    // session over IPv6 must not be aborted by the candidate checker.
+    expect(
+        localCandidate(
+            'candidate:1 1 UDP 0 fe80::73a2:22fa:fed6:d097 25101 typ host'),
+        isTrue);
+    expect(
+        localCandidate(
+            'candidate:1 1 UDP 0 2408:8207:1:2:3:4:5:6 25101 typ host'),
+        isTrue);
+    expect(
+        localDescription('v=0\r\n'
+            'a=candidate:1 1 UDP 0 192.168.5.110 25101 typ host\r\n'
+            'a=candidate:2 1 UDP 0 fe80::a0a4:fbb8:ed25:3e37 25101 typ host\r\n'),
+        isTrue);
+    // A public IPv4 host candidate is still a direct candidate. Only relay and
+    // reflexive candidates are refused on a LAN-only session.
     expect(
         localDescription(
             'v=0\r\na=candidate:1 1 UDP 0 8.8.8.8 25101 typ host\r\n'),
+        isTrue);
+    expect(
+        localDescription('v=0\r\n'
+            'a=candidate:1 1 UDP 0 192.168.5.110 25101 typ srflx raddr 0.0.0.0\r\n'),
         isFalse);
     expect(localCandidate('candidate:1 1 UDP 0 host.local 25101 typ host'),
         isFalse);

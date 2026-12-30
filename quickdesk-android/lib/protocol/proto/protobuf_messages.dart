@@ -158,6 +158,7 @@ Uint8List encodeControlMessage({
   bool? audioControlEnable,
   String? capabilities,
   VideoLayoutMsg? videoLayout,
+  bool framerateBoost = false,
 }) => concatBytes([
   if (clipboardEvent != null)
     lengthDelimitedField(1, encodeClipboardEvent(clipboardEvent)),
@@ -167,6 +168,15 @@ Uint8List encodeControlMessage({
     lengthDelimitedField(3, concatBytes([
       varintField(1, videoEnabled ?? true),
       if (targetFramerate != null) varintField(5, targetFramerate),
+      if (framerateBoost)
+        lengthDelimitedField(
+          4,
+          concatBytes([
+            varintField(1, true),
+            varintField(2, 30),
+            varintField(3, 300),
+          ]),
+        ),
     ])),
   if (extension != null)
     lengthDelimitedField(9, concatBytes([

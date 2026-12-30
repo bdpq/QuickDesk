@@ -6,8 +6,10 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../api/signaling_api.dart';
 import '../core/rand_id.dart';
@@ -43,6 +45,53 @@ String sessionTimeoutCode(SessionState stage) => switch (stage) {
   _ => 'SESSION_FAILED',
 };
 
+/// 修正 BUNDLE 组内 a=extmap 的 id 冲突：
+/// 同一 URI 在各 m-line 使用同一 id；不同 URI 复用同一 id 时改用空闲 id。
+/// 否则 libwebrtc 在 setLocalDescription 时报
+/// "A BUNDLE group contains a codec collision for header extension id=N"。
+String _normalizeBundledExtmapIds(String sdp) {
+  final extmapRe = RegExp(r'^a=extmap:(\d+)(/\S+)?\s+(\S+)\s*$');
+  final usedIds = <int>{};
+  for (final line in sdp.split('\r\n')) {
+    final m = extmapRe.firstMatch(line);
+    if (m != null) usedIds.add(int.parse(m.group(1)!));
+  }
+  final idToUri = <int, String>{};
+  final uriToId = <String, int>{};
+
+  int allocateId() {
+    for (var id = 12; id < 256; id++) {
+      if (!usedIds.contains(id)) {
+        usedIds.add(id);
+        return id;
+      }
+    }
+    return 255;
+  }
+
+  final out = <String>[];
+  for (final line in sdp.split('\r\n')) {
+    final m = extmapRe.firstMatch(line);
+    if (m == null) {
+      out.add(line);
+      continue;
+    }
+    final origId = int.parse(m.group(1)!);
+    final dir = m.group(2) ?? '';
+    final uri = m.group(3)!;
+    var id = uriToId[uri] ?? origId;
+    if (!uriToId.containsKey(uri) &&
+        idToUri.containsKey(id) &&
+        idToUri[id] != uri) {
+      id = allocateId();
+    }
+    idToUri[id] = uri;
+    uriToId[uri] = id;
+    out.add(id == origId ? line : 'a=extmap:$id$dir $uri');
+  }
+  return out.join('\r\n');
+}
+
 class ClientSession {
   Timer? _deadline;
   bool _closing = false;
@@ -63,6 +112,17 @@ class ClientSession {
   Spake2ClientAuthenticator? _authenticator;
   RTCPeerConnection? _pc;
   late final DataChannelHandler dcHandler = DataChannelHandler(onLog: _log);
+  File? _diagFile;
+
+  Future<void> _openDiagLog() async {
+    try {
+      final dir = await getExternalStorageDirectory();
+      if (dir == null) return;
+      final file = File('${dir.path}/client_session.log');
+      file.writeAsStringSync('', flush: true);
+      _diagFile = file;
+    } catch (_) {}
+  }
 
   /// 远端 candidate：remote description 就绪前缓冲
   late final RemoteCandidateSink _remoteCandidates = RemoteCandidateSink(
@@ -118,6 +178,7 @@ class ClientSession {
     this.deviceId = deviceId;
 
     try {
+      await _openDiagLog();
       _setState(SessionState.connecting);
 
       // 1. 共享密钥哈希: HMAC(device_id, device_id + access_code)
@@ -192,6 +253,71 @@ class ClientSession {
       _log('connect failed: $failureReason');
       _setState(SessionState.failed);
       rethrow;
+    }
+  }
+
+  /// 主动发一次带 video 的 re-offer，用于打破主机侧的“无 transceiver”死结。
+  ///
+  /// 该 Windows 主机会自己发起 offer，但它的 offer 里始终没有 video 段；
+  /// 主机日志同时出现 "Webrtc desktop size 0x0"、
+  /// "No transceiver, can't set updated framerate" 与
+  /// "Not scheduling capture because framerate is set to 0"，
+  /// 即：没有 video transceiver → 帧率恒为 0 → 采集不启动 → 永远不会补 video 段。
+  /// 由客户端补一段 recvonly video 发起重协商，给主机一个可用的 transceiver。
+  Future<void> requestVideoRenegotiation() async {
+    final pc = _pc;
+    final transport = _transport;
+    final authKey = _authenticator?.authKey;
+    if (pc == null || transport == null || authKey == null || _closing) return;
+    try {
+      final state = await pc.getSignalingState();
+      if (state != RTCSignalingState.RTCSignalingStateStable) {
+        _log('skip video renegotiation: signaling state $state');
+        return;
+      }
+      final transceivers = await pc.getTransceivers();
+      _log('renegotiation transceivers: ${transceivers.map((t) => '${t.receiver.track?.kind}:mid=${t.mid}').toList()}');
+      var hasVideo = false;
+      for (final t in transceivers) {
+        final kind = t.receiver.track?.kind;
+        if (kind == 'video' && t.mid.isNotEmpty) hasVideo = true;
+      }
+      if (hasVideo) {
+        _log('video transceiver already negotiated, skip renegotiation');
+        return;
+      }
+      // 主机先发的两次 offer 会让初始 offer 里的 transceiver 变成 mid 为空的残留。
+      // 它们若继续参与后续 BUNDLE offer，会和已协商的 m-line 产生 header extension
+      // id 冲突（codec collision for header extension id=1），必须先停掉。
+      for (final t in transceivers) {
+        if (t.mid.isEmpty) {
+          _log('stopping stale transceiver ${t.receiver.track?.kind}:mid=${t.mid}');
+          await t.stop();
+        }
+      }
+      await pc.addTransceiver(
+        kind: RTCRtpMediaType.RTCRtpMediaTypeVideo,
+        init: RTCRtpTransceiverInit(direction: TransceiverDirection.RecvOnly),
+      );
+      final offer = await pc.createOffer();
+      final rawOfferSdp = offer.sdp!;
+      final offerSdp = _normalizeBundledExtmapIds(rawOfferSdp);
+      if (offerSdp != rawOfferSdp) {
+        _log('normalized offer extmaps for BUNDLE');
+      }
+      await pc.setLocalDescription(RTCSessionDescription(offerSdp, 'offer'));
+      _log('renegotiation offer sdp: ${_sdpSummary(offerSdp)}');
+      final signature = signSdp(authKey, offerSdp, 'offer');
+      transport.send(
+        _jingleBuilder.buildTransportInfoSdp(
+          offerSdp,
+          'offer',
+          signature: signature,
+        ),
+      );
+      _log('sent video renegotiation offer');
+    } catch (e) {
+      _log('video renegotiation failed: $e');
     }
   }
 
@@ -374,14 +500,45 @@ class ClientSession {
     _setState(SessionState.failed);
   }
 
-  Future<void> _createAndSendOffer() async {
-    if (lan != null) {
-      preferredVideoCodec = await QualitySettings.loadCodec();
-      if (_closing) return;
-      _transport!.send(_jingleBuilder.buildSessionInitiate(
-          null, _authenticator!.getFirstNegotiationMessage()));
-      return;
+  /// 在 SCTP 可用之后创建 "event" DataChannel（键鼠输入）。
+  ///
+  /// 注意：Windows / Chromium 主机自己会通过 DCEP 打开 event、control、
+  /// video_stats 通道，客户端自建同名通道会占用同一 SID 并触发
+  /// "StreamId reserved"，因此该方法默认不再调用，仅保留给自研主机端。
+  Future<void> _ensureEventChannel(String reason) async {
+    if (_eventChannel != null || _pc == null || _closing) return;
+    try {
+      _eventChannel = await _pc!.createDataChannel(
+        'event',
+        createRemotingDataChannelInit(),
+      );
+      dcHandler.handleDataChannel(_eventChannel!);
+      _log('created "event" DataChannel ($reason): sid=${_eventChannel!.id}');
+    } catch (e) {
+      _log('failed to create "event" DataChannel ($reason): $e');
     }
+  }
+
+  /// 打印 SDP 里与 SCTP/媒体段结构相关的关键行，便于定位协商失败点。
+  String _sdpSummary(String sdp) {
+    final parts = <String>[];
+    for (final line in sdp.split(RegExp(r'\r?\n'))) {
+      if (line.startsWith('m=') ||
+          line.startsWith('a=mid:') ||
+          line.startsWith('a=sctp-port') ||
+          line.startsWith('a=max-message-size') ||
+          line.startsWith('a=setup') ||
+          line.startsWith('a=group:')) {
+        parts.add(line.trim());
+      }
+    }
+    return parts.join(' | ');
+  }
+
+  Future<void> _createAndSendOffer() async {
+    // 局域网与云端统一走「客户端出 offer」：与桌面主控一致。
+    // 若让主机出 offer，主机在收到 answer 后会立刻判定数据通道未初始化并销毁
+    // PeerConnection（日志：One or more data channels were not initialized）。
     final videoTransceiver = await _pc!.addTransceiver(
       kind: RTCRtpMediaType.RTCRtpMediaTypeVideo,
       init: RTCRtpTransceiverInit(direction: TransceiverDirection.RecvOnly),
@@ -392,8 +549,15 @@ class ClientSession {
     );
 
     preferredVideoCodec = await QualitySettings.loadCodec();
+
     await _applyCodecPreferences(videoTransceiver: videoTransceiver);
     final offer = await _pc!.createOffer();
+    _log(
+      'offer sdp check: app=${offer.sdp!.contains("m=application")} '
+      'sctp=${offer.sdp!.contains("a=sctp-port")} '
+      'setup=${RegExp(r"a=setup:(\w+)").firstMatch(offer.sdp!)?.group(1)}',
+    );
+    _log('offer sdp: ${_sdpSummary(offer.sdp!)}');
     if (relayOnly && !isRelayDescription(offer.sdp!)) {
       _failRelay();
       return;
@@ -441,9 +605,27 @@ class ClientSession {
     }
 
     if (trimmed.startsWith('<')) {
+      // 诊断：记录原始 XML 的关键属性，便于发现被 sid 过滤或解析失败的消息
+      final action = RegExp(r'action="([^"]*)"').firstMatch(trimmed)?.group(1);
+      final sid = RegExp(r'\bsid="([^"]*)"').firstMatch(trimmed)?.group(1);
+      final descType = RegExp(r'<session-description[^>]*type="([^"]*)"')
+          .firstMatch(trimmed)?.group(1);
+      _log(
+        'raw xml len=${trimmed.length} action=$action sid=$sid '
+        'descType=$descType hasSdp=${trimmed.contains('session-description')}',
+      );
+      if (trimmed.contains('type="error"')) {
+        final errMatch =
+            RegExp(r'<error[\s\S]*?</error>|<error[^>]*/>').firstMatch(trimmed);
+        final iqId = RegExp(r'\bid="([^"]*)"').firstMatch(trimmed)?.group(1);
+        final err = errMatch?.group(0) ?? '';
+        _log('RAW IQ ERROR id=$iqId err=${err.length > 400 ? err.substring(0, 400) : err}');
+      }
       final parsed = _jingleParser.parse(trimmed);
       if (parsed != null) {
         await _handleJingleMessage(parsed);
+      } else {
+        _log('XML parse returned null: ${trimmed.substring(0, trimmed.length < 160 ? trimmed.length : 160)}');
       }
     }
   }
@@ -468,10 +650,34 @@ class ClientSession {
   }
 
   Future<void> _handleJingleMessage(JingleMessage message) async {
+    // LAN 信令中继会把本端发出的 XML 原样广播回来（自回显）。若不丢弃，
+    // 自己发出的重协商 offer 会被当成远端 offer 执行 rollback，直接拆掉连接。
+    if (message.from.isNotEmpty &&
+        _jingleBuilder.localJid.isNotEmpty &&
+        message.from == _jingleBuilder.localJid) {
+      _log(
+        'DROP self echo: action=${message.action} iq=${message.iqType} '
+        'sdp=${message.sdp?.type}',
+      );
+      return;
+    }
+    if (message.iqType == 'error') {
+      // IQ error 的 payload 是原请求回显，绝不能当作对端 SDP 处理
+      _log('DROP iq error payload: action=${message.action} sdp=${message.sdp?.type}');
+      return;
+    }
+    _log(
+      'jingle action=${message.action} sid=${message.sid} iq=${message.iqType} '
+      'from=${message.from} sdp=${message.sdp?.type} auth=${message.authMessage != null} '
+      'cands=${message.iceCandidates.length}',
+    );
     // 过滤不属于本会话的消息（多客户端并发场景）
     if (message.sid.isNotEmpty &&
         _jingleBuilder.sessionId != null &&
         message.sid != _jingleBuilder.sessionId) {
+      if (message.sdp != null) {
+        _log('DROP sid mismatch: action=${message.action} sdp=${message.sdp!.type} sid=${message.sid}');
+      }
       if (message.iqType == 'set' &&
           message.iqId.isNotEmpty &&
           message.from.isNotEmpty) {
@@ -490,9 +696,23 @@ class ClientSession {
     if (lan != null && message.sdp != null) {
       final sdp = message.sdp!;
       final key = _authenticator?.authKey;
-      if (message.action != 'transport-info' || sdp.type != 'offer' ||
-          key == null || !verifySdpSignature(key, sdp.sdp, 'offer', sdp.signature) ||
-          !localDescription(sdp.sdp)) {
+      final isOffer = sdp.type == 'offer';
+      final checked = isOffer
+          ? (message.action == 'transport-info' &&
+              key != null &&
+              verifySdpSignature(key, sdp.sdp, 'offer', sdp.signature) &&
+              localDescription(sdp.sdp))
+          : (sdp.type == 'answer' &&
+              (sdp.signature == null ||
+                  sdp.signature!.isEmpty ||
+                  (key != null &&
+                      verifySdpSignature(
+                          key, sdp.sdp, 'answer', sdp.signature))));
+      if (!checked) {
+        _log(
+          'LAN SDP rejected: action=${message.action} type=${sdp.type} '
+          'sig=${sdp.signature == null ? 'null' : sdp.signature!.isNotEmpty}',
+        );
         failureReason = 'AUTH_INVALID';
         _setState(SessionState.failed);
         return;
@@ -544,6 +764,9 @@ class ClientSession {
 
     if (message.sdp != null) {
       try {
+        _log(
+          'session-accept sdp: ${_sdpSummary(message.sdp!.sdp)}',
+        );
         await _pc!.setRemoteDescription(
           RTCSessionDescription(message.sdp!.sdp, message.sdp!.type),
         );
@@ -559,6 +782,7 @@ class ClientSession {
   Future<void> _handleTransportInfo(JingleMessage message) async {
     if (message.sdp != null) {
       final sdpType = message.sdp!.type;
+      _log('incoming $sdpType sdp: ${_sdpSummary(message.sdp!.sdp)}');
       try {
         if (sdpType == 'offer') {
           // 重协商：host 会重新发 offer（如开始推视频流）
@@ -573,13 +797,25 @@ class ClientSession {
             RTCSessionDescription(message.sdp!.sdp, 'offer'),
           );
 
+          // 不再自建 "event" 通道：Windows 主机自己会通过 DCEP 打开
+          // event / video_stats / control 通道，我方自建会占用同一 SID，
+          // 触发 "Failed to create DataChannel ... StreamId reserved"，
+          // 连带把主机的 control 通道顶掉，表现为“已连接但无画面”。
           await _applyCodecPreferences();
           final answer = await _pc!.createAnswer();
+          _log(
+            'answer sdp check: app=${answer.sdp!.contains("m=application")} '
+            'sctp=${answer.sdp!.contains("a=sctp-port")} '
+            'setup=${RegExp(r"a=setup:(\w+)").firstMatch(answer.sdp!)?.group(1)} '
+            'bundle=${answer.sdp!.contains("a=group:BUNDLE")}',
+          );
+          _log('answer sdp: ${_sdpSummary(answer.sdp!)}');
           if (relayOnly && !isRelayDescription(answer.sdp!)) {
             _failRelay();
             return;
           }
           if (lan != null && !localDescription(answer.sdp!)) {
+            failureReason = 'LAN_DESCRIPTION_REJECTED';
             _setState(SessionState.failed);
             return;
           }
@@ -591,28 +827,30 @@ class ClientSession {
               'authentication key unavailable for SDP signature',
             );
           }
-          final signature = signSdp(authKey, answer.sdp!, 'answer');
-          _transport!.send(
-            _jingleBuilder.buildTransportInfoSdp(
-              answer.sdp!,
-              'answer',
-              signature: signature,
-            ),
+          final answerSdpForLan =
+              lan != null ? lanAnswerSdp(answer.sdp!) : answer.sdp!;
+          _log(
+            'lan answer sdp candidates: '
+            '${RegExp(r"^a=candidate:.*$", multiLine: true).allMatches(answer.sdp!).length} -> '
+            '${RegExp(r"^a=candidate:.*$", multiLine: true).allMatches(answerSdpForLan).length}',
           );
-          _log('sent SDP answer via transport-info');
+          final signature = signSdp(authKey, answerSdpForLan, 'answer');
+          final answerXml = _jingleBuilder.buildTransportInfoSdp(
+            answerSdpForLan,
+            'answer',
+            signature: signature,
+          );
+          final answerIqId = RegExp(r'\bid="([^"]*)"').firstMatch(answerXml)?.group(1);
+          _log('FULL ANSWER XML: $answerXml');
+          _transport!.send(answerXml);
+          _log('sent SDP answer via transport-info iqId=$answerIqId');
 
-          // Host 要求 client 创建 "event" DataChannel（键鼠输入）
-          if (_eventChannel == null) {
-            _eventChannel = await _pc!.createDataChannel(
-              'event',
-              createRemotingDataChannelInit(),
-            );
-            dcHandler.handleDataChannel(_eventChannel!);
-            _log(
-              'created outgoing "event" DataChannel: '
-              'sid=${_eventChannel!.id}',
-            );
-          }
+          // “双数据通道就绪”是主机开始推视频的前提：host 建 control，
+          // client 建 event。必须在 setLocalDescription(answer) 之后才建，
+          // 否则 DCEP 的 OPEN 会和主机 control 通道抢同一个 SID，触发
+          // "StreamId reserved" 并把 control 通道顶掉（表现为已连接但无画面）。
+          // 时序与 WebClient/js/protocol/session.js:671-680 保持一致。
+          await _ensureEventChannel('after answer');
         } else {
           await _pc!.setRemoteDescription(
             RTCSessionDescription(message.sdp!.sdp, sdpType),
@@ -685,6 +923,13 @@ class ClientSession {
   void _log(String message) {
     // ignore: avoid_print
     print('[ClientSession] $message');
+    try {
+      _diagFile?.writeAsStringSync(
+        '${DateTime.now().toIso8601String()} $message\n',
+        mode: FileMode.append,
+        flush: true,
+      );
+    } catch (_) {}
     if (!_logCtrl.isClosed) _logCtrl.add(message);
   }
 

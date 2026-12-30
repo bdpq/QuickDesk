@@ -87,13 +87,15 @@ class DataChannelHandler {
       if (identical(_controlChannel, channel)) _handleControlState(state);
     };
     channel.onMessage = (msg) {
-      if (_disposed || !identical(_controlChannel, channel) || !msg.isBinary) {
+      if (_disposed || !identical(_controlChannel, channel)) return;
+      if (!msg.isBinary) {
+        onLog?.call('control rx non-binary: len=${msg.text.length}');
         return;
       }
       try {
         _handleControlMessage(decodeControlMessage(msg.binary));
-      } catch (_) {
-        // 忽略无法解析的消息
+      } catch (e) {
+        onLog?.call('control rx parse error (${msg.binary.length}B): $e');
       }
     };
     _handleControlState(channel.state);
@@ -148,6 +150,11 @@ class DataChannelHandler {
   }
 
   void _handleControlMessage(ControlMessage message) {
+    onLog?.call(
+      'control rx: caps=${message.capabilities} ext=${message.extension} '
+      'layoutTracks=${message.videoLayout?.videoTracks.length} '
+      'videoEnabled=${message.videoEnabled} clip=${message.clipboardEvent != null}',
+    );
     onControlMessage?.call(message);
     if (message.extension != null) _extensionCtrl.add(message.extension!);
     if (clipboardAllowed && message.clipboardEvent != null) {
@@ -223,8 +230,11 @@ class DataChannelHandler {
     _sendControl(encodeControlMessage(audioControlEnable: enable));
   }
 
-  void sendVideoEnabled(bool enabled) =>
-      _sendControl(encodeControlMessage(videoEnabled: enabled));
+  void sendVideoEnabled(bool enabled, {bool framerateBoost = false}) =>
+      _sendControl(encodeControlMessage(
+        videoEnabled: enabled,
+        framerateBoost: framerateBoost,
+      ));
 
   void sendExtension(String type, String data) =>
       _sendControl(encodeControlMessage(extension: (type, data)));
@@ -243,7 +253,10 @@ class DataChannelHandler {
   }
 
   void sendClientResolution(ClientResolutionMsg resolution) {
-    if (!inputAllowed) return;
+    // 分辨率协商是会话控制消息（走 control 通道），不能受 _canInput（依赖首帧画面）
+    // 限制，否则“无首帧→不发分辨率→主机 desktop size=0x0→永不采集视频”死锁。
+    // 键鼠输入仍由 _sendEvent 的 inputAllowed 检查保护。
+    if (!controlReady) return;
     if (resolution.width <= 0 ||
         resolution.height <= 0 ||
         resolution.width > 7680 ||

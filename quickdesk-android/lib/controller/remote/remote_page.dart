@@ -78,6 +78,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   late final ClientSession _session;
   late final SessionAccess _access;
   Timer? _capabilityTimer;
+  Timer? _videoStartTimer;
+  bool _videoStartAllowed = false;
   bool get _canInput => _state == SessionState.connected && _foreground && _firstFrame && _rendererReady && _access.input;
   late final TouchInputController _touch;
   late final TouchPointerRouter _pointerRouter;
@@ -131,6 +133,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _landscape = true;
   RemotePreferences? _preferences;
   bool _qualityRestored = false;
+  bool _videoStartSent = false;
 
   @override
   void initState() {
@@ -229,6 +232,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               'NO_RESPONSE' => 'remote.noAnswer',
               'SEND_TIMEOUT' => 'remote.sendFailed',
               'AUTH_TIMEOUT' || 'TOKEN_INVALID' || 'AUTH_INVALID' => 'remote.authFailed',
+              'LAN_DESCRIPTION_REJECTED' => 'remote.lanRejected',
               'ICE_FAILED' => 'remote.iceFailed',
               'TURN_UNAVAILABLE' => 'remote.turnUnavailable',
               'TURN_FAILED' => 'remote.turnFailed',
@@ -278,15 +282,32 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _subs.add(
       _session.dcHandler.onControlReady.listen((_) {
         final browse = _fileOnly ? 'quickdeskFileBrowserV1 qd-folder-archive ' : '';
-        _session.dcHandler.sendCapabilities('${browse}qd-clipboard-png fileTransfer qd-wall-ack ${_access.capabilities}');
+        // 对齐桌面 Qt 客户端能力声明：必须含 multiStream，否则主机只建 legacy 流，
+        // 采集尺寸算成 0x0（Webrtc capture size 0x0）导致不采集不推 video。
+        _session.dcHandler.sendCapabilities(
+          '${browse}sendAttentionSequenceAction lockWorkstationAction releaseAllInputAction '
+          'fileTransfer privacyScreen virtualDisplay multiStream qd-wall-preview qd-wall-ack '
+          'qd-transfer-priority qd-clipboard-png ${_access.capabilities}',
+        );
         _capabilityTimer?.cancel();
         _capabilityTimer = Timer(const Duration(seconds: 5), () {
           if (!mounted || _access.negotiated != null) return;
           _access.hostCapabilities('');
           _applyAccess();
         });
-        _syncVideo();
-        _session.setAudioMuted(_audioMuted);
+        // 等主机完成它自己发起的 offer/answer 协商（回到 stable）后再请求视频。
+        // 过早发 FramerateBoost/ClientResolution 会让主机的视频 transceiver 在
+        // have-local-offer 期间创建，OnRenegotiationNeeded 被跳过，主机不会补发
+        // 带 m=video 的 offer，客户端就永远收不到画面。
+        _videoStartTimer?.cancel();
+        _videoStartTimer = Timer(const Duration(milliseconds: 1000), () {
+          if (!mounted || _state != SessionState.connected) return;
+          _videoStartAllowed = true;
+          _videoStartSent = true;
+          _syncVideo();
+          _requestVideoStart();
+          _session.setAudioMuted(_audioMuted);
+        });
       }),
     );
 
@@ -388,8 +409,21 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   void _applyAccess() {
     if (!mounted) return;
     final controlling = _state == SessionState.connected && _access.input;
+    debugPrint('[RemotePage] access: negotiated=${_access.negotiated} granted=${_access.granted} '
+        'requested=${_access.requested} input=${_access.input} denied=${_access.denied} caps="$_hostCaps"');
     _session.dcHandler.inputAllowed = _canInput;
     _session.dcHandler.clipboardAllowed = controlling;
+    // ClientResolution 发送前会检查 dcHandler.inputAllowed（未授权时直接丢弃）。
+    // 此前在 onControlReady 里首发时授权还没回来，分辨率请求被吞，主机 desktop size
+    // 一直是 0x0、framerate 被置 0。必须在 inputAllowed 变为 true 后补发一次。
+    if (!_videoStartSent &&
+        _videoStartAllowed &&
+        _session.dcHandler.inputAllowed &&
+        _session.dcHandler.controlReady &&
+        !_fileOnly) {
+      _videoStartSent = true;
+      _requestVideoStart();
+    }
     if (controlling && !_qualityRestored && _foreground &&
         _session.dcHandler.controlReady && canRequestDesktopQuality(_hostCaps)) {
       _qualityRestored = true;
@@ -609,6 +643,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   // ==================== 多显示器 ====================
 
   void _onVideoLayout(VideoLayoutMsg layout) {
+    debugPrint('[RemotePage] videoLayout rx: tracks=${layout.videoTracks.length} '
+        '${layout.videoTracks.map((t) => '${t.mediaStreamId}(${t.width}x${t.height},screen=${t.screenId})').toList()}');
     final route = DisplayRoute(layout, _selectedStreamId);
     _displays = route.displays;
     if (_displays.isEmpty) {
@@ -799,9 +835,28 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
   }
 
+  /// 双通道就绪后主动点火：主机只有在拿到客户端的
+  /// VideoControl(enable, targetFramerate) 与 ClientResolution 之后才会
+  /// 调度采集。缺这两条时主机会打印
+  /// "Webrtc desktop size 0x0" + "Not scheduling capture because framerate is set to 0"，
+  /// 视频流虽然建了但一帧都不出。
+  void _requestVideoStart() {
+    if (_fileOnly) return;
+    final dc = _session.dcHandler;
+    if (!dc.controlReady) return;
+    final fps = _preferences?.framerate ?? 30;
+    dc.sendVideoEnabled(true, framerateBoost: true);
+    dc.sendTargetFramerate(fps);
+    dc.sendClientResolution(const ClientResolutionMsg(1920, 1080));
+    // ignore: avoid_print
+    print('[RemotePage] request video start: enable=true fps=$fps res=1920x1080 inputAllowed=${dc.inputAllowed}');
+  }
+
   void _syncVideo() {
     if (!_session.dcHandler.controlReady) return;
-    _session.dcHandler.sendVideoEnabled(_foreground && !_fileOnly);
+    // 普通控制会话不要因为 _foreground 未就绪而向主机发 enable=false 暂停采集；
+    // 被控端收到 enable=false 会把采集调度停掉，后续还需再发 enable=true 恢复。
+    _session.dcHandler.sendVideoEnabled(!_fileOnly);
     if (_hostCaps.split(' ').contains('qd-wall-ack')) {
       _videoRevision = _videoRevision % 0x7fffffff + 1;
       _session.dcHandler.sendExtension('qd-wall-sync', '$_videoRevision');
@@ -1219,6 +1274,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   void dispose() {
     unawaited(widget.connectionLog?.finish());
     _capabilityTimer?.cancel();
+    _videoStartTimer?.cancel();
     _firstFrameTimeout?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _touch.onCursorMoved = null;
