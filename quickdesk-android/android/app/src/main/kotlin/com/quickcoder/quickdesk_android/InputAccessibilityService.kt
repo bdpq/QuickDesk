@@ -3,11 +3,13 @@ package com.quickcoder.quickdesk_android
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import java.io.File
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -104,15 +106,41 @@ class InputAccessibilityService : AccessibilityService() {
     }
 
     private fun dispatchTap(x: Float, y: Float) {
-        val path = Path().apply { moveTo(clampX(x), clampY(y)) }
+        // 优先走无障碍节点点击：系统文件选择器、设置等标准控件对 ACTION_CLICK
+        // 响应稳定。部分 ROM 会"接受"零长度合成手势却不上报点击（表现为
+        // dispatchGesture completed 但界面无反应），节点点击可绕开该问题。
+        if (clickNodeAt(x, y)) {
+            inputTrace("tap(${x.toInt()},${y.toInt()}) node-click ok")
+            return
+        }
+        // 无节点可点时（Canvas/游戏/自绘界面）退化为手势。
+        val path = Path().apply {
+            moveTo(clampX(x), clampY(y))
+            lineTo(clampX(x) + 1f, clampY(y)) // 极短位移，提升被识别为点击的概率
+        }
         val stroke = GestureDescription.StrokeDescription(path, 0, TAP_DURATION_MS)
-        dispatch(stroke)
+        if (!dispatch(stroke, "tap(${x.toInt()},${y.toInt()})")) {
+            inputTrace("tap(${x.toInt()},${y.toInt()}) gesture rejected")
+        }
+    }
+
+    /** 找到坐标处可点击的无障碍节点并执行点击。 */
+    private fun clickNodeAt(x: Float, y: Float): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val target = findClickable(root, x, y) ?: return false
+        val ok = try {
+            target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        } catch (_: Throwable) {
+            false
+        }
+        inputTrace("node-click ${target.className} ok=$ok")
+        return ok
     }
 
     private fun dispatchLongPress(x: Float, y: Float) {
         val path = Path().apply { moveTo(clampX(x), clampY(y)) }
         val stroke = GestureDescription.StrokeDescription(path, 0, LONG_PRESS_MS)
-        dispatch(stroke)
+        dispatch(stroke, "longPress(${x.toInt()},${y.toInt()})")
     }
 
     private fun dispatchDrag(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
@@ -122,7 +150,7 @@ class InputAccessibilityService : AccessibilityService() {
         }
         val dur = durationMs.coerceIn(MIN_DRAG_MS, MAX_DRAG_MS)
         val stroke = GestureDescription.StrokeDescription(path, 0, dur)
-        dispatch(stroke)
+        dispatch(stroke, "drag(${x1.toInt()},${y1.toInt()}->${x2.toInt()},${y2.toInt()})")
     }
 
     private fun dispatchScroll(x: Float, y: Float, wheelDeltaY: Float) {
@@ -135,12 +163,62 @@ class InputAccessibilityService : AccessibilityService() {
             lineTo(clampX(x), endY)
         }
         val stroke = GestureDescription.StrokeDescription(path, 0, SCROLL_DURATION_MS)
-        dispatch(stroke)
+        dispatch(stroke, "scroll(${x.toInt()},${y.toInt()})")
     }
 
-    private fun dispatch(stroke: GestureDescription.StrokeDescription) {
+    private fun dispatch(stroke: GestureDescription.StrokeDescription, label: String): Boolean {
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        dispatchGesture(gesture, null, null)
+        val accepted = dispatchGesture(
+            gesture,
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    inputTrace("$label completed")
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    inputTrace("$label cancelled")
+                }
+            },
+            null,
+        )
+        inputTrace(
+            "$label accepted=$accepted " +
+                "metrics=${resources.displayMetrics.widthPixels}x${resources.displayMetrics.heightPixels}",
+        )
+        return accepted
+    }
+
+    /** 递归查找坐标处最深层可点击节点。 */
+    private fun findClickable(
+        node: AccessibilityNodeInfo,
+        x: Float,
+        y: Float,
+    ): AccessibilityNodeInfo? {
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        if (!bounds.contains(x.toInt(), y.toInt())) return null
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val found = findClickable(child, x, y)
+            if (found != null) return found
+        }
+        return if (node.isClickable &&
+            bounds.contains(x.toInt(), y.toInt())
+        ) {
+            node
+        } else {
+            null
+        }
+    }
+
+    /** 输入注入链路诊断日志（logcat 被 ROM 屏蔽时仍可 run-as 读取）。 */
+    private fun inputTrace(message: String) {
+        try {
+            val file = File(filesDir, "quickdesk_input.log")
+            if (file.length() > 256 * 1024) file.writeText("")
+            file.appendText("${System.currentTimeMillis()} $message\n")
+        } catch (_: Throwable) {
+        }
     }
 
     // ==================== 键盘 ====================
@@ -155,7 +233,9 @@ class InputAccessibilityService : AccessibilityService() {
             0x0076 -> GLOBAL_ACTION_RECENTS        // Menu → 最近任务
             else -> return false                    // 其它键交给增强档
         }
-        return performGlobalAction(action)
+        val ok = performGlobalAction(action)
+        inputTrace("globalAction usage=$usage ok=$ok")
+        return ok
     }
 
     fun performBack() = performGlobalAction(GLOBAL_ACTION_BACK)
@@ -204,7 +284,7 @@ class InputAccessibilityService : AccessibilityService() {
 
         private const val MOVE_THRESHOLD = 12.0    // px，超过视为拖拽
         private const val LONG_PRESS_MS = 500L
-        private const val TAP_DURATION_MS = 40L
+        private const val TAP_DURATION_MS = 100L
         private const val MIN_DRAG_MS = 80L
         private const val MAX_DRAG_MS = 2000L
         private const val SCROLL_GAIN = 1.2f

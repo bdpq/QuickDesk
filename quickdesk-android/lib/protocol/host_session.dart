@@ -22,6 +22,7 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -30,6 +31,9 @@ import '../api/signaling_api.dart' show IceServerEntry;
 import 'auth/spake2_authenticator.dart';
 import 'datachannel_config.dart';
 import 'datachannel_handler.dart';
+import 'file_transfer.dart' show wrapRtcDataChannel;
+import 'host_file_transfer.dart';
+import 'host_file_browser.dart';
 import 'host_input.dart';
 import 'session_access.dart';
 import 'server_grant.dart';
@@ -97,8 +101,18 @@ class HostSession {
   /// 收到的客户端输入事件（鼠标/键盘/文本）回调 → 交注入层
   final void Function(HostInputEvent event)? onInput;
 
-  /// Host 声明的能力集（最小集：无文件传输/隐私屏）
+  /// Host 声明的能力集（如 fileTransfer）
   final String capabilities;
+
+  /// Android 被控端文件传输：入站文件落盘发布回调、控制端请求下载时的选文件回调、
+  /// UI 事件与暂存目录。仅当声明了 fileTransfer 且两个回调均提供时启用。
+  final HostFilePublisher? publishReceivedFile;
+  final HostFilePicker? pickOutgoingFile;
+  final void Function(HostFileEvent event)? onFileEvent;
+  final Directory? stagingRoot;
+
+  /// 是否已授予 Android “所有文件访问权限”，用于 file 角色和文件浏览器门控。
+  final bool Function()? fileAccessGranted;
 
   HostSessionState state = HostSessionState.idle;
   String? failureReason;
@@ -155,6 +169,11 @@ class HostSession {
     this.iceServers = const [],
     this.onInput,
     this.capabilities = '',
+    this.publishReceivedFile,
+    this.pickOutgoingFile,
+    this.onFileEvent,
+    this.stagingRoot,
+    this.fileAccessGranted,
   });
 
   String get _hostJid => '$deviceId@quickdesk.local/$_hostResource';
@@ -346,6 +365,30 @@ class _HostPeer implements HostClientConnection {
   Spake2HostAuthenticator? _auth;
   RTCPeerConnection? _pc;
 
+  /// 远端文件浏览器：quickdesk-file-browser 通道的目录列表与令牌解析。
+  late final HostFileBrowser _browser = HostFileBrowser(
+    hasStorageAccess: () => session.fileAccessGranted?.call() ?? true,
+    onEvent: session.onFileEvent,
+    onLog: (m) => session._log('peer[$clientId] $m'),
+  );
+
+  /// 文件传输管理器：仅当 Host 声明 fileTransfer 能力且提供回调时懒创建。
+  late final HostFileTransferManager? _files = () {
+    if (!session.capabilities.split(' ').contains('fileTransfer')) return null;
+    final publish = session.publishReceivedFile;
+    final pick = session.pickOutgoingFile;
+    if (publish == null || pick == null) return null;
+    return HostFileTransferManager(
+      publish: publish,
+      pickOutgoing: pick,
+      publishToDirectory: _browser.publishToDirectory,
+      resolveOutgoing: _browser.resolveSource,
+      onEvent: session.onFileEvent,
+      onLog: (m) => session._log('peer[$clientId] $m'),
+      stagingRoot: session.stagingRoot,
+    );
+  }();
+
   /// control（本端创建）/ event（对端创建）双通道
   late final DataChannelHandler _channels = DataChannelHandler(
     onControlMessage: _handleControl,
@@ -385,7 +428,11 @@ class _HostPeer implements HostClientConnection {
   final Uint8List verifier;
   final HostRole _role;
   _HostPeer({required this.session, required this.clientId,
-    required this.verifier, SessionRole? ceiling}) : _role = HostRole(ceiling: ceiling);
+    required this.verifier, SessionRole? ceiling})
+    : _role = HostRole(
+        ceiling: ceiling,
+        fileAllowed: session.fileAccessGranted,
+      );
 
   @override
   DateTime? connectedAt;
@@ -668,8 +715,27 @@ class _HostPeer implements HostClientConnection {
         'peer[$clientId] incoming datachannel: ${channel.label} '
         '(sid=${channel.id}, state=${channel.state})',
       );
-      if (channel.label == 'event') {
+      final channelLabel = channel.label ?? '';
+      if (channelLabel == 'event') {
         _channels.handleDataChannel(channel);
+      } else if (HostFileBrowser.isBrowserChannel(channelLabel)) {
+        if (session.capabilities.split(' ').contains('quickdeskFileBrowserV1')) {
+          _browser.accept(wrapRtcDataChannel(channel));
+        } else {
+          session._log('peer[$clientId] file browser ignored: capability disabled');
+          unawaited(channel.close());
+        }
+      } else if (channelLabel.startsWith('filetransfer-') ||
+          channelLabel.startsWith('quickdesk-file-transfer-')) {
+        final manager = _files;
+        if (manager != null) {
+          manager.accept(wrapRtcDataChannel(channel), label: channelLabel);
+        } else {
+          session._log(
+            'peer[$clientId] filetransfer ignored: host file transfer disabled',
+          );
+          unawaited(channel.close());
+        }
       }
     };
   }
@@ -919,6 +985,8 @@ class _HostPeer implements HostClientConnection {
       } catch (_) {}
     }
     _queue.clear();
+    await _files?.dispose();
+    await _browser.dispose();
     await _channels.dispose();
     if (_pc != null) {
       await _pc!.close();

@@ -74,20 +74,39 @@ Uint8List _encSuccess() => lengthDelimitedField(4, Uint8List(0));
 Uint8List _encRequestTransfer(String? source) => lengthDelimitedField(
     5, source == null ? Uint8List(0) : lengthDelimitedField(1, source));
 
+/// Host and client share one wire format. The Android host reuses these
+/// helpers to answer filetransfer-* channels opened by desktop/web clients.
+Uint8List encodeFtMetadata(String filename, int size, {String? destination}) =>
+    _encMetadata(filename, size, destination);
+Uint8List encodeFtData(Uint8List data) => _encData(data);
+Uint8List encodeFtEnd() => _encEnd();
+Uint8List encodeFtSuccess() => _encSuccess();
+Uint8List encodeFtRequestTransfer({String? source}) =>
+    _encRequestTransfer(source);
+Uint8List encodeFtError(int type) =>
+    lengthDelimitedField(6, varintField(1, type));
+
 // ==================== 解码 ====================
 
-class _FtMessage {
+class FtMessage {
   bool metadata = false;
   String? metaFilename;
   int? metaSize;
+
+  /// 文件管理器（quickdeskFileBrowserV1）上传时附带的目标目录令牌。
+  String? metaDestination;
   Uint8List? data;
   bool end = false;
   bool success = false;
+  bool requestTransfer = false;
+
+  /// 文件管理器下载时指定的来源令牌（普通文件条目或 qd-folder:<id>）。
+  String? requestSource;
   int? errorType;
 }
 
-_FtMessage _decode(Uint8List data) {
-  final msg = _FtMessage();
+FtMessage decodeFtMessage(Uint8List data) {
+  final msg = FtMessage();
   final reader = ProtobufReader(data);
   while (reader.hasMore) {
     final tag = reader.readTag();
@@ -111,6 +130,18 @@ _FtMessage _decode(Uint8List data) {
         reader.skipField(tag.wireType);
         msg.success = true;
         break;
+      case 5:
+        msg.requestTransfer = true;
+        final reqReader = ProtobufReader(reader.readBytes());
+        while (reqReader.hasMore) {
+          final rt = reqReader.readTag();
+          if (rt.fieldNumber == 1 && rt.wireType == 2) {
+            msg.requestSource = reqReader.readString();
+          } else {
+            reqReader.skipField(rt.wireType);
+          }
+        }
+        break;
       case 6:
         final errReader = ProtobufReader(reader.readBytes());
         msg.errorType = 0;
@@ -130,7 +161,7 @@ _FtMessage _decode(Uint8List data) {
   return msg;
 }
 
-void _decodeMetadata(Uint8List data, _FtMessage msg) {
+void _decodeMetadata(Uint8List data, FtMessage msg) {
   final reader = ProtobufReader(data);
   while (reader.hasMore) {
     final tag = reader.readTag();
@@ -138,6 +169,8 @@ void _decodeMetadata(Uint8List data, _FtMessage msg) {
       msg.metaFilename = reader.readString();
     } else if (tag.fieldNumber == 2 && tag.wireType == 0) {
       msg.metaSize = reader.readVarint();
+    } else if (tag.fieldNumber == 3 && tag.wireType == 2) {
+      msg.metaDestination = reader.readString();
     } else {
       reader.skipField(tag.wireType);
     }
@@ -211,6 +244,9 @@ class _RtcFileTransferChannel implements FileTransferChannel {
   Future<void> close() => channel.close();
 }
 
+FileTransferChannel wrapRtcDataChannel(RTCDataChannel channel) =>
+    _RtcFileTransferChannel(channel);
+
 enum FileTransferStatus { queued, transferring, completed, cancelled, failed }
 
 class FileTransferTask {
@@ -236,24 +272,39 @@ class FileTransferTask {
       totalBytes > 0 ? (bytes / totalBytes).clamp(0.0, 1.0).toDouble() : 0;
 }
 
+/// Monotonic transfer id shared across sessions. Chromium host indexes active
+/// transfers by the numeric suffix in filetransfer-<id>, so restarting at 0 on
+/// every reconnect collides with finished transfers and the host closes the
+/// channel immediately.
+int _nextTransferId = 1;
+
+typedef DownloadPublisher = Future<String?> Function(String filename, File staged);
+
 class FileTransferManager extends ChangeNotifier {
   final pacing = UploadPacing();
   final Future<FileTransferChannel> Function(String) _createChannel;
   final Duration idleTimeout;
+  final Future<FileTransferChannel?> Function()? takePooledChannel;
+  final DownloadPublisher? downloadPublisher;
   final List<FileTransferTask> _tasks = [];
   final Map<String, void Function()> _cancelHooks = {};
-  int _seq = 0;
   bool _disposed = false;
   bool _running = false;
   final _progressClock = Stopwatch()..start();
 
-  FileTransferManager(RTCPeerConnection Function() pcProvider)
-      : this.withChannelFactory((label) async => _RtcFileTransferChannel(
-            await pcProvider().createDataChannel(
-                label, createRemotingDataChannelInit())));
+  FileTransferManager(RTCPeerConnection Function() pcProvider,
+      {Future<FileTransferChannel?> Function()? takePooledChannel,
+      DownloadPublisher? downloadPublisher})
+      : this.withChannelFactory(
+            (label) async => _RtcFileTransferChannel(await pcProvider()
+                .createDataChannel(label, createRemotingDataChannelInit())),
+            takePooledChannel: takePooledChannel,
+            downloadPublisher: downloadPublisher);
 
   FileTransferManager.withChannelFactory(this._createChannel,
-      {this.idleTimeout = const Duration(seconds: 60)});
+      {this.idleTimeout = const Duration(seconds: 60),
+      this.takePooledChannel,
+      this.downloadPublisher});
 
   List<FileTransferTask> get tasks => List.unmodifiable(_tasks);
 
@@ -302,7 +353,7 @@ class FileTransferManager extends ChangeNotifier {
       throw StateError('The transfer queue is full');
     }
     final prefix = browserId == null ? 'filetransfer-' : 'quickdesk-file-transfer-';
-    final task = FileTransferTask('$prefix${_seq++}', filename, source,
+    final task = FileTransferTask('$prefix${_nextTransferId++}', filename, source,
         download: download, browserId: browserId);
     _tasks.add(task);
     _changed();
@@ -400,7 +451,19 @@ class FileTransferManager extends ChangeNotifier {
         task.totalBytes = await openedInput.length();
       }
       if (getStopped()) return;
-      final creation = _createChannel(task.id).then<FileTransferChannel?>((created) async {
+      Future<FileTransferChannel> openChannel() async {
+        // flutter_webrtc on Android does not reliably send DCEP OPEN for
+        // in-band channels created after signaling reaches stable. Reuse the
+        // channels negotiated during session setup for classic transfers; the
+        // file-browser channel keeps its own distinct label.
+        if (task._browserId == null) {
+          final pooled = await takePooledChannel?.call();
+          if (pooled != null) return pooled;
+        }
+        return _createChannel(task.id);
+      }
+
+      final creation = openChannel().then<FileTransferChannel?>((created) async {
         if (getStopped()) {
           try { await created.close(); } catch (_) {}
           return null;
@@ -461,7 +524,7 @@ class FileTransferManager extends ChangeNotifier {
 
       Future<void> onData(Uint8List bytes) async {
         if (getStopped()) return;
-        final message = _decode(bytes);
+        final message = decodeFtMessage(bytes);
         touch();
         if (message.errorType != null) {
           stop('Host error ${message.errorType}');
@@ -507,7 +570,18 @@ class FileTransferManager extends ChangeNotifier {
           final destination = '${staging!.path}${Platform.pathSeparator}${task.filename}';
           await File('${staging!.path}${Platform.pathSeparator}payload.part').rename(destination);
           if (getStopped()) return;
-          task.savedPath = destination;
+          var saved = destination;
+          final publisher = downloadPublisher;
+          if (publisher != null) {
+            try {
+              final publicPath = await publisher(task.filename, File(destination));
+              if (publicPath != null && publicPath.isNotEmpty) saved = publicPath;
+            } catch (_) {
+              // Keep the private staging copy as fallback.
+            }
+          }
+          if (getStopped()) return;
+          task.savedPath = saved;
           // Download completion means our file is durable and finalized. The
           // peer may close immediately after receiving success; that must not
           // delete the committed file or relabel it as a failure.

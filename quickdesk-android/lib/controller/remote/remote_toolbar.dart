@@ -33,6 +33,8 @@ class RemoteToolbar extends StatelessWidget {
   final VoidCallback onRightClick;
   final VoidCallback onToggleDrag;
   final bool dragArmed;
+  final bool directTouch;
+  final VoidCallback? onToggleDirectTouch;
   final ValueChanged<int> onControlKey;
 
   const RemoteToolbar({
@@ -65,6 +67,8 @@ class RemoteToolbar extends StatelessWidget {
     required this.onRightClick,
     required this.onToggleDrag,
     required this.dragArmed,
+    this.directTouch = false,
+    this.onToggleDirectTouch,
     required this.onControlKey,
   });
 
@@ -105,6 +109,31 @@ class RemoteToolbar extends StatelessWidget {
                 dragArmed ? 'remote.cancelDrag' : 'remote.armDrag',
               ),
               onPressed: onToggleDrag,
+            ),
+            // 常驻工具栏在 320dp 窄屏下必须完整可见；IconButton 默认 48dp
+            // 会挤出 more_vert，这里用固定 32dp 的紧凑命中区承载后加的
+            // 「直接触摸」开关（图标 Icons.touch_app，点哪点哪）。
+            SizedBox(
+              width: 32,
+              height: 40,
+              child: Tooltip(
+                message: L10n.t(
+                  directTouch
+                      ? 'remote.disableDirectTouch'
+                      : 'remote.enableDirectTouch',
+                ),
+                child: InkWell(
+                  onTap: onToggleDirectTouch,
+                  child: Center(
+                    child: Icon(
+                      Icons.touch_app,
+                      size: 20,
+                      color:
+                          directTouch ? Colors.lightBlueAccent : Colors.white,
+                    ),
+                  ),
+                ),
+              ),
             ),
             ],
             IconButton(

@@ -137,6 +137,44 @@ class ClientSession {
 
   RTCDataChannel? _eventChannel;
 
+  /// flutter_webrtc 在 Android 上，会话进入 Stable 之后新建的 in-band
+  /// DataChannel 不会向对端发出 DCEP OPEN。把文件传输通道提前到 offer
+  /// 协商期创建，确保它们随 SDP 一起建立并在连接稳定后处于 OPEN。
+  /// 传输结束通道即关闭、不放回池，32 条是单次会话的传输上限。
+  static const int kPrecreatedFileChannels = 32;
+  final List<RTCDataChannel> _precreatedFileChannels = [];
+
+  /// 从池中取一条已 OPEN 的通道；调用方接管其生命周期。
+  RTCDataChannel? takePrecreatedFileChannel() {
+    for (var i = 0; i < _precreatedFileChannels.length; i++) {
+      final ch = _precreatedFileChannels[i];
+      if (ch.state == RTCDataChannelState.RTCDataChannelOpen) {
+        _precreatedFileChannels.removeAt(i);
+        _log('take precreated file channel label=${ch.label} sid=${ch.id}');
+        return ch;
+      }
+    }
+    _log('precreated file channel pool has no open channel '
+        '(size=${_precreatedFileChannels.length})');
+    return null;
+  }
+
+  Future<void> _precreateFileTransferChannels() async {
+    if (_precreatedFileChannels.isNotEmpty || _pc == null || _closing) return;
+    for (var i = 1; i <= kPrecreatedFileChannels; i++) {
+      try {
+        final ch = await _pc!.createDataChannel(
+          'filetransfer-$i',
+          createRemotingDataChannelInit(),
+        );
+        _precreatedFileChannels.add(ch);
+      } catch (e) {
+        _log('precreate filetransfer-$i failed: $e');
+      }
+    }
+    _log('precreated ${_precreatedFileChannels.length} filetransfer channels');
+  }
+
   // 消息串行处理队列（防止 async 处理交叉）
   late final SerialTaskQueue<String> _signalQueue = SerialTaskQueue(
     _processSignalingMessage,
@@ -851,6 +889,11 @@ class ClientSession {
           // "StreamId reserved" 并把 control 通道顶掉（表现为已连接但无画面）。
           // 时序与 WebClient/js/protocol/session.js:671-680 保持一致。
           await _ensureEventChannel('after answer');
+          // 与 event 同一时机预建文件传输通道池：必须在主机下发的
+          // m=application offer 已完成 answer 协商之后创建，不能提前塞进
+          // 初始 offer，否则主机再次发 transport-info offer 会触发
+          // “Failed to start SCTP transport”，客户端卡在认证中。
+          await _precreateFileTransferChannels();
         } else {
           await _pc!.setRemoteDescription(
             RTCSessionDescription(message.sdp!.sdp, sdpType),
@@ -896,6 +939,12 @@ class ClientSession {
     _signalQueue.clear();
     remoteStreams.clear();
     _eventChannel = null;
+    for (final ch in _precreatedFileChannels) {
+      try {
+        await ch.close();
+      } catch (_) {}
+    }
+    _precreatedFileChannels.clear();
     _transport?.disconnect();
     _transport = null;
     final pc = _pc;

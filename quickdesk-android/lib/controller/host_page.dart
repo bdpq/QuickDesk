@@ -17,6 +17,7 @@ import '../host/host_credential_store.dart';
 import '../host/lan_storage.dart';
 import '../host/input_injector.dart';
 import '../l10n/app_strings.dart';
+import '../protocol/host_file_transfer.dart';
 import '../protocol/host_session.dart';
 
 class HostPage extends StatefulWidget {
@@ -39,11 +40,12 @@ class _HostPageState extends State<HostPage> with WidgetsBindingObserver {
   int _configuration = 0;
   Future<void> _configurationWork = Future<void>.value();
   String? _serverScope;
-  final List<StreamSubscription<HostStatus>> _subs = [];
+  final List<StreamSubscription<dynamic>> _subs = [];
 
   final InputInjector _injector = InputInjector();
   bool _shizukuRunning = false;
   bool _shizukuAvailable = false;
+  bool _fileAccessGranted = false;
 
   @override
   void initState() {
@@ -67,6 +69,17 @@ class _HostPageState extends State<HostPage> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _controller?.wake();
+      unawaited(_refreshFileAccess());
+    }
+  }
+
+  Future<void> _refreshFileAccess() async {
+    final controller = _controller;
+    if (controller == null) return;
+    final granted = await controller.refreshFileAccess();
+    if (!mounted || !identical(_controller, controller)) return;
+    if (granted != _fileAccessGranted) {
+      setState(() => _fileAccessGranted = granted);
     }
   }
 
@@ -129,6 +142,7 @@ class _HostPageState extends State<HostPage> with WidgetsBindingObserver {
             apiKey: settings.apiKeyOrNull,
           );
           _controller = controller;
+          unawaited(_refreshFileAccess());
           _serverScope = scope;
           _codeEnabled = true;
           _reveal = false;
@@ -150,6 +164,12 @@ class _HostPageState extends State<HostPage> with WidgetsBindingObserver {
                   status.stage == HostStage.error) {
                 WakelockPlus.disable();
               }
+            }),
+          );
+          _subs.add(
+            controller.onFileEvent.listen((event) {
+              if (!mounted || !identical(_controller, controller)) return;
+              _showFileEvent(event);
             }),
           );
           final creds = await controller.loadCredentials();
@@ -400,6 +420,10 @@ class _HostPageState extends State<HostPage> with WidgetsBindingObserver {
 
           const SizedBox(height: 16),
           _buildBackendCard(scheme),
+          if (!_fileAccessGranted) ...[
+            const SizedBox(height: 16),
+            _buildFileAccessCard(scheme),
+          ],
           const SizedBox(height: 16),
           Card(
             child: Padding(
@@ -690,6 +714,44 @@ class _HostPageState extends State<HostPage> with WidgetsBindingObserver {
     );
   }
 
+  Widget _buildFileAccessCard(ColorScheme scheme) {
+    return Card(
+      color: scheme.surfaceContainerHighest,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.folder_shared_outlined, color: scheme.primary),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    L10n.t('host.fileAccessTitle'),
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              L10n.t('host.fileAccessDesc'),
+              style: TextStyle(fontSize: 12, color: scheme.outline),
+            ),
+            const SizedBox(height: 12),
+            FilledButton.tonal(
+              onPressed: () async {
+                await _controller?.openFileAccessSettings();
+              },
+              child: Text(L10n.t('host.fileAccessEnable')),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildAccessibilityPrompt(ColorScheme scheme) {
     return Card(
       color: scheme.errorContainer,
@@ -725,6 +787,24 @@ class _HostPageState extends State<HostPage> with WidgetsBindingObserver {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  /// 控制端上传/下载的结果提示。接收文件会显示实际保存位置，便于在
+  /// 手机文件管理器里找到（Android 10+ 为「下载/QuickDesk」）。
+  void _showFileEvent(HostFileEvent event) {
+    final message = switch (event.kind) {
+      HostFileEventKind.received =>
+        '已收到 ${event.filename}${event.path == null ? '' : '\n${event.path}'}',
+      HostFileEventKind.sent => '已发送 ${event.filename}',
+      HostFileEventKind.failed =>
+        '文件传输出错：${event.filename} ${event.message ?? ''}',
+    };
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 6),
+        content: Text(message),
       ),
     );
   }

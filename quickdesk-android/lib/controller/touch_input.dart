@@ -8,6 +8,10 @@
 ///   长按         → 右键
 ///   双指捏合     → 绕捏合中心缩放（1x–5x），不跳动
 ///   双指滑动     → 任意缩放下滚轮；捏合开始后锁定缩放/平移
+///
+/// 直接触摸模式（directTouchMode，默认关闭）：
+///   轻点即点击手指位置（点哪点哪）；放大后单指拖动平移画面；
+///   双击第二击锁定第一击的远端坐标。
 library;
 
 import 'dart:async';
@@ -18,6 +22,7 @@ import 'package:flutter/gestures.dart';
 import '../core/geometry.dart';
 import '../protocol/datachannel_handler.dart';
 import '../protocol/proto/protobuf_messages.dart';
+import '../util/diag_log.dart';
 
 const _longPressTimeout = Duration(milliseconds: 500);
 const _doubleTapGap = Duration(milliseconds: 300);
@@ -49,6 +54,17 @@ class TouchInputController {
 
   bool leftButtonHeld = false;
   bool dragArmed = false;
+
+  /// 直接触摸模式（点哪点哪）；默认关闭为触控板模式。
+  bool directTouchMode = false;
+  double? _firstTapCursorX;
+  double? _firstTapCursorY;
+  bool _panGesture = false;
+  int _traceClickSeq = 0;
+  int _traceMovesSinceClick = 0;
+  int? _traceLastClickMs;
+
+  bool get panWhenZoomed => directTouchMode && isZoomed;
 
   void Function()? onCursorMoved;
   void Function()? onTransformChanged;
@@ -205,12 +221,32 @@ class TouchInputController {
       _moved = false;
       _twoFingerMode = 'pending';
       _secondTap = _isSecondTap(event.position);
+      DiagLog.log(
+        'TOUCH',
+        'down#${_traceClickSeq + 1} secondTap=$_secondTap '
+        'pos=(${event.position.dx.round()},${event.position.dy.round()})',
+      );
+      // 放大 + 直接触摸：单指拖动改为平移画面，轻点时才定位远端光标。
+      // 平移优先于「双击后拖动」，避免连续拖动浏览时误按住远程左键。
+      _panGesture = panWhenZoomed && !leftButtonHeld && !dragArmed;
       if (!_secondTap) {
         _lastTapTime = null;
         _lastTapPos = null;
+        _firstTapCursorX = null;
+        _firstTapCursorY = null;
         if (!leftButtonHeld && !dragArmed) _startLongPress();
       }
+      // 直接触摸：按下即定位，轻点/双击/长按/拖拽都从手指位置开始。
+      // 放大浏览手势把定位推迟到「确实是轻点/长按」时，避免拖画布时远端
+      // 鼠标跟着手指乱跳、触发 hover。
+      if (directTouchMode &&
+          !_panGesture &&
+          !leftButtonHeld &&
+          !dragArmed) {
+        _placeCursorAtScreen(event.position);
+      }
     } else if (pointerCount == 2) {
+      _panGesture = false;
       dragArmed = false;
       _cancelLongPress();
       if (_dragging) {
@@ -220,6 +256,8 @@ class TouchInputController {
       _secondTap = false;
       _lastTapTime = null;
       _lastTapPos = null;
+      _firstTapCursorX = null;
+      _firstTapCursorY = null;
       _moved = true;
       _twoFingerMode = 'pending';
     }
@@ -242,6 +280,7 @@ class TouchInputController {
   }) {
     if (_suppressUntilUp) return;
     if (pointerCount == 1 && _activeTouches == 1) {
+      final wasMoved = _moved;
       final dx = event.position.dx - _lastSinglePos.dx;
       final dy = event.position.dy - _lastSinglePos.dy;
       _lastSinglePos = event.position;
@@ -251,6 +290,16 @@ class TouchInputController {
         _cancelLongPress();
       }
       if (!_moved) return;
+
+      if (_panGesture) {
+        // 阈值内的小位移此前被丢弃，首次越过阈值时用累计位移补齐，
+        // 之后按增量平移，画面 1:1 跟手。
+        _panBy(
+          wasMoved ? dx : event.position.dx - _touchStartPos.dx,
+          wasMoved ? dy : event.position.dy - _touchStartPos.dy,
+        );
+        return;
+      }
 
       // RustDesk 鼠标模式：单指始终移动光标；放大时画布自动跟随
       // A second tap followed by movement is the common mobile drag gesture.
@@ -343,15 +392,31 @@ class TouchInputController {
         dragArmed = false;
         onCursorMoved?.call();
       } else if (!_moved) {
+        // 放大浏览手势在按下时未定位远端光标，确认是轻点后再定位，
+        // 保证「点哪点哪」，同时拖动画布的过程不会移动远端鼠标。
+        if (_panGesture) _placeCursorAtScreen(_touchStartPos);
         // Emit every tap immediately so both clients produce the same
         // standard two-click sequence for a double-click.
+        if (_secondTap &&
+            _firstTapCursorX != null &&
+            _firstTapCursorY != null) {
+          // 双击第二击：复位到第一击的光标坐标，保证两击发往同一远端点，
+          // 避免手指落点差异让 Windows 识别成两次单击。
+          cursorX = _firstTapCursorX!;
+          cursorY = _firstTapCursorY!;
+          onCursorMoved?.call();
+        }
         _sendClick(MouseButton.left);
         if (_secondTap) {
           _lastTapTime = null;
           _lastTapPos = null;
+          _firstTapCursorX = null;
+          _firstTapCursorY = null;
         } else {
           _lastTapTime = DateTime.now();
           _lastTapPos = _touchStartPos;
+          _firstTapCursorX = cursorX;
+          _firstTapCursorY = cursorY;
         }
         _secondTap = false;
       }
@@ -366,6 +431,7 @@ class TouchInputController {
     }
 
     if (remainingPointers == 0) {
+      _panGesture = false;
       _twoFingerMode = 'pending';
       _pinchStartDist = 0;
     }
@@ -379,12 +445,15 @@ class TouchInputController {
 
   void cancelGesture({bool notify = true}) {
     _cancelLongPress();
+    _panGesture = false;
     if (leftButtonHeld) _releaseLeftButton(notify: false);
     _dragging = false;
     dragArmed = false;
     _secondTap = false;
     _lastTapTime = null;
     _lastTapPos = null;
+    _firstTapCursorX = null;
+    _firstTapCursorY = null;
     _moved = false;
     _twoFingerMode = 'pending';
     _pinchStartDist = 0;
@@ -405,6 +474,16 @@ class TouchInputController {
     onCursorMoved?.call();
   }
 
+  /// 切换「直接触摸 / 触控板」。切换时终止进行中的手势并清掉抑制标志，
+  /// 避免上一次手势残留的按住状态或「等所有手指抬起」状态吃掉下一次触摸。
+  void setDirectTouchMode(bool enabled) {
+    if (directTouchMode == enabled) return;
+    cancelGesture(notify: false);
+    directTouchMode = enabled;
+    _suppressUntilUp = false;
+    onCursorMoved?.call();
+  }
+
   bool _isSecondTap(Offset position) {
     if (_lastTapTime == null ||
         _lastTapPos == null ||
@@ -418,6 +497,7 @@ class TouchInputController {
 
   void _moveCursor(double dx, double dy) {
     if (remoteWidth <= 0 || remoteHeight <= 0) return;
+    _traceMovesSinceClick++;
     cursorX = (cursorX + dx).clamp(0, remoteWidth - 1.0);
     cursorY = (cursorY + dy).clamp(0, remoteHeight - 1.0);
 
@@ -461,6 +541,18 @@ class TouchInputController {
     if (remoteWidth <= 0 || remoteHeight <= 0) return;
     final x = cursorX.round() + remoteOriginX;
     final y = cursorY.round() + remoteOriginY;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final gap = _traceLastClickMs == null ? -1 : now - _traceLastClickMs!;
+    final moves = _traceMovesSinceClick;
+    _traceClickSeq++;
+    _traceLastClickMs = now;
+    _traceMovesSinceClick = 0;
+    DiagLog.log(
+      'TOUCH',
+      'click#$_traceClickSeq ${button.name} x=$x y=$y '
+      'gap=${gap}ms movesBetween=$moves direct=$directTouchMode '
+      'secondTap=$_secondTap',
+    );
     dcHandler.sendMouseEvent(
       MouseEventMsg(x: x, y: y, button: button.value, buttonDown: true),
     );
@@ -487,6 +579,8 @@ class TouchInputController {
     _longPressTimer = Timer(_longPressTimeout, () {
       _longPressTimer = null;
       if (!_moved && !leftButtonHeld) {
+        // 放大浏览手势把定位推迟了，长按右键前先补上手指位置。
+        if (_panGesture) _placeCursorAtScreen(_touchStartPos);
         _sendClick(MouseButton.right);
         _moved = true;
       }
@@ -516,6 +610,16 @@ class TouchInputController {
     final maxY = math.max(0.0, (rect.height * scale - viewportHeight) / 2);
     translateX = translateX.clamp(-maxX, maxX);
     translateY = translateY.clamp(-maxY, maxY);
+  }
+
+  /// 放大浏览：手指位移直接加到画布平移上（1:1 跟手），
+  /// 与捏合缩放共用 [_clampTranslate] 的边界，避免画面跑飞。
+  void _panBy(double dx, double dy) {
+    if (!isZoomed) return;
+    translateX += dx;
+    translateY += dy;
+    _clampTranslate();
+    onTransformChanged?.call();
   }
 
   /// 光标靠近屏幕边缘时自动平移画布（RustDesk / WebClient 跟镜）
@@ -568,6 +672,22 @@ class TouchInputController {
       c.dx + translateX + (localX - c.dx) * scale,
       c.dy + translateY + (localY - c.dy) * scale,
     );
+  }
+
+  /// 直接触摸模式：先移动远端鼠标到手指位置，再让后续点击落在同一坐标。
+  /// 单独发一条移动事件，兼容只按坐标更新光标、忽略按下事件坐标的被控端。
+  void _placeCursorAtScreen(Offset screen) {
+    final point = displayPoint(screen);
+    if (point == null) return;
+    cursorX = point.dx;
+    cursorY = point.dy;
+    dcHandler.sendMouseEvent(
+      MouseEventMsg(
+        x: cursorX.round() + remoteOriginX,
+        y: cursorY.round() + remoteOriginY,
+      ),
+    );
+    onCursorMoved?.call();
   }
 
   /// 供 UI 画虚拟光标用

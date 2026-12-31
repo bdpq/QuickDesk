@@ -16,6 +16,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../../api/signaling_api.dart';
 import '../../account/connection_log.dart';
+import '../../core/app_settings.dart';
 import '../../core/geometry.dart';
 import '../../core/remote_preferences.dart';
 import '../../account/account_scope.dart';
@@ -23,6 +24,7 @@ import '../../l10n/app_strings.dart';
 import '../../protocol/client_session.dart';
 import '../../protocol/signaling/lan.dart';
 import '../../protocol/file_transfer.dart';
+import '../../util/public_download.dart';
 import '../../protocol/session_access.dart';
 import '../../protocol/proto/protobuf_messages.dart';
 import '../clipboard_sync.dart';
@@ -83,6 +85,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool get _canInput => _state == SessionState.connected && _foreground && _firstFrame && _rendererReady && _access.input;
   late final TouchInputController _touch;
   late final TouchPointerRouter _pointerRouter;
+  bool _touchModeTouched = false;
+
+  /// 放大后单指拖动的提示，每次进入远程页只弹一次。
+  bool _zoomPanHintShown = false;
   RTCVideoRenderer _renderer = RTCVideoRenderer();
   int _generation = 0;
   MediaStream? _boundStream;
@@ -165,9 +171,47 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       if (mounted) setState(() {});
     };
     _touch.onTransformChanged = () {
-      if (mounted) setState(() {});
+      if (!mounted) return;
+      setState(() {});
+      // 首次进入放大状态时提示新的拖动语义，避免用户仍按“拖光标”操作。
+      if (_touch.isZoomed && _touch.directTouchMode && !_zoomPanHintShown) {
+        _zoomPanHintShown = true;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 2),
+            content: Text(L10n.t('remote.zoomPanHint')),
+          ),
+        );
+      }
     };
     _init();
+    unawaited(_loadTouchMode());
+  }
+
+  /// 恢复上次选择的输入模式；默认仍是触控板模式。
+  Future<void> _loadTouchMode() async {
+    final enabled = await AppSettings.loadDirectTouchMode();
+    if (!mounted || _touchModeTouched || _touch.directTouchMode == enabled) {
+      return;
+    }
+    _touch.setDirectTouchMode(enabled);
+  }
+
+  void _toggleDirectTouch() {
+    _touchModeTouched = true;
+    _cancelAllInput();
+    final enabled = !_touch.directTouchMode;
+    _touch.setDirectTouchMode(enabled); // 内部 onCursorMoved 触发重建
+    unawaited(AppSettings.saveDirectTouchMode(enabled));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 2),
+        content: Text(
+          L10n.t(enabled ? 'remote.directTouchOn' : 'remote.directTouchOff'),
+        ),
+      ),
+    );
   }
 
   Future<void> _applyOrientation() async {
@@ -442,8 +486,17 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       if (_keyboardVisible) _toggleKeyboard();
     }
     if (_supportsFileTransfer) {
-      _fileTransfer ??= FileTransferManager(() => _session.peerConnection!)
-        ..addListener(_updateStats);
+      _fileTransfer ??= FileTransferManager(
+        () => _session.peerConnection!,
+        // 优先复用协商期预建的通道池：flutter_webrtc 在 Android 上，
+        // 会话 Stable 之后新建的 in-band DataChannel 发不出 DCEP OPEN。
+        takePooledChannel: () async {
+          final ch = _session.takePrecreatedFileChannel();
+          return ch == null ? null : wrapRtcDataChannel(ch);
+        },
+        // 下载完成后发布到公共 /sdcard/Download/QuickDesk；失败回退私有目录。
+        downloadPublisher: PublicDownloadPublisher.publish,
+      )..addListener(_updateStats);
       final caps = _hostCaps.split(' ');
       if (_fileOnly && _access.granted == SessionRole.file &&
           caps.contains('quickdeskFileBrowserV1')) {
@@ -1156,6 +1209,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     onRightClick: () => _touch.click(right: true),
                     onToggleDrag: _touch.toggleDrag,
                     dragArmed: _touch.dragArmed || _touch.leftButtonHeld,
+                    directTouch: _touch.directTouchMode,
+                    onToggleDirectTouch: _toggleDirectTouch,
                     onControlKey: _sendControlKey,
                     onSendClipboard: () async => _clipboard?.syncNow(),
                     onToggleStats: _toggleStats,

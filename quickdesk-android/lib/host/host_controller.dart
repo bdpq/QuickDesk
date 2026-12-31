@@ -7,8 +7,10 @@
 library;
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../api/host_api.dart';
 import '../api/signaling_api.dart' show SignalingApiException, IceServerEntry;
@@ -17,8 +19,11 @@ import '../protocol/signaling/lan.dart';
 import '../protocol/signaling/lan_pair.dart';
 import '../l10n/app_strings.dart';
 import '../protocol/auth/spake2.dart' as spake2;
+import '../protocol/host_file_transfer.dart';
 import '../protocol/host_session.dart';
+import '../util/received_file.dart';
 import 'host_credential_store.dart';
+import 'host_file_picker.dart';
 import 'host_presence.dart';
 import 'input_injector.dart';
 import 'screen_capture.dart';
@@ -56,6 +61,12 @@ class HostStatus {
 
 class HostController {
   static const _identityChannel = MethodChannel('quickdesk/host_identity');
+  static const _fileStoreChannel = MethodChannel('quickdesk/file_store');
+  static const _fileAccessChannel = MethodChannel('quickdesk/file_access');
+
+  /// Android 被控端向控制端声明文件传输与文件管理器能力。
+  static const String hostCapabilities =
+      'fileTransfer quickdeskFileBrowserV1';
 
   final String signalingUrl;
   final String? apiKey;
@@ -89,9 +100,16 @@ class HostController {
   final _statusCtrl = StreamController<HostStatus>.broadcast();
   Stream<HostStatus> get onStatus => _statusCtrl.stream;
 
+  final _fileEventCtrl = StreamController<HostFileEvent>.broadcast();
+  Stream<HostFileEvent> get onFileEvent => _fileEventCtrl.stream;
+
   HostStage _stage = HostStage.idle;
   int _peerCount = 0;
   bool _updatingAccessCode = false;
+  bool _fileAccessGranted = false;
+
+  /// 是否已授予 Android “所有文件访问权限”（MANAGE_EXTERNAL_STORAGE）。
+  bool get fileAccessGranted => _fileAccessGranted;
 
   HostController({
     required this.signalingUrl,
@@ -108,6 +126,97 @@ class HostController {
   String? get deviceId => _creds?.deviceId;
   String? get managementSecret => _local == null ? _creds?.deviceSecret : null;
   String? get accessCode => _creds?.accessCode;
+
+  // ==================== 被控端文件传输 ====================
+
+  /// 控制端上传完成：先把暂存文件落到 app 私有外部目录（保证一定能写），
+  /// 再尝试通过 MediaStore 发布到系统「下载/QuickDesk」。发布成功即删除
+  /// 私有副本；发布失败保留私有副本兜底。Android 10 以下保持私有目录路径。
+  Future<String> _publishReceivedFile(String filename, File staged) async {
+    return publishReceivedFile(
+      filename: filename,
+      staged: staged,
+      preparePrivate: (name, source) async {
+        final dir = await _receivedDir();
+        final target = await _uniqueTarget(dir, name);
+        await source.copy(target);
+        return File(target);
+      },
+      publishPublic: (name, privateCopy) =>
+          _fileStoreChannel.invokeMethod<String>(
+        'publishToDownloads',
+        {
+          'sourcePath': privateCopy.path,
+          'displayName': privateCopy.path.split(Platform.pathSeparator).last,
+        },
+      ),
+    );
+  }
+
+  Future<Directory> _receivedDir() async {
+    Directory base;
+    try {
+      base = await getExternalStorageDirectory() ??
+          await getApplicationDocumentsDirectory();
+    } catch (_) {
+      base = await getApplicationDocumentsDirectory();
+    }
+    final dir = Directory(
+      '${base.path}${Platform.pathSeparator}QuickDesk'
+      '${Platform.pathSeparator}Received',
+    );
+    await dir.create(recursive: true);
+    return dir;
+  }
+
+  /// 同名文件不覆盖，追加 (1)/(2) 后缀，避免重复上传丢数据。
+  Future<String> _uniqueTarget(Directory dir, String filename) async {
+    var candidate = '${dir.path}${Platform.pathSeparator}$filename';
+    var index = 1;
+    while (await File(candidate).exists()) {
+      final dot = filename.lastIndexOf('.');
+      final name = dot > 0 ? filename.substring(0, dot) : filename;
+      final ext = dot > 0 ? filename.substring(dot) : '';
+      candidate = '${dir.path}${Platform.pathSeparator}$name ($index)$ext';
+      index++;
+    }
+    return candidate;
+  }
+
+  /// 控制端请求下载：在本机弹文件选择器（被控画面上可直接操作）。
+  Future<String?> _pickOutgoingFile() => HostFilePickerChannel.pickFile();
+
+  /// 刷新共享存储权限状态。Windows 仅传文件/文件管理器需要该权限。
+  Future<bool> refreshFileAccess() async {
+    bool granted = false;
+    try {
+      granted = await _fileAccessChannel.invokeMethod<bool>('isGranted') ?? false;
+    } catch (_) {
+      granted = false;
+    }
+    _fileAccessGranted = granted;
+    return granted;
+  }
+
+  /// 打开系统“所有文件访问权限”授权页。
+  Future<void> openFileAccessSettings() async {
+    try {
+      await _fileAccessChannel.invokeMethod<void>('openSettings');
+    } catch (_) {}
+  }
+
+  void _emitFileEvent(HostFileEvent event) {
+    if (!_disposed && !_fileEventCtrl.isClosed) _fileEventCtrl.add(event);
+  }
+
+  /// 传输暂存目录用应用 cache（比 Directory.systemTemp 在 Android 上更可靠）。
+  Future<Directory?> _stagingRoot() async {
+    try {
+      return await getTemporaryDirectory();
+    } catch (_) {
+      return null;
+    }
+  }
 
   Future<HostCredentials> loadCredentials() async {
     _creds = await _store.load();
@@ -314,6 +423,9 @@ class HostController {
       throw StateError('Android host certificate is unavailable');
     }
     final capture = _captureResult!;
+    final stagingRoot = await _stagingRoot();
+    await refreshFileAccess();
+    _check(generation);
     final session = HostSession(
       signalingUrl: local?.url ?? signalingUrl,
       deviceId: deviceId,
@@ -323,6 +435,12 @@ class HostController {
       screenWidth: capture.width,
       screenHeight: capture.height,
       iceServers: iceServers,
+      capabilities: hostCapabilities,
+      publishReceivedFile: _publishReceivedFile,
+      pickOutgoingFile: _pickOutgoingFile,
+      onFileEvent: _emitFileEvent,
+      stagingRoot: stagingRoot,
+      fileAccessGranted: () => _fileAccessGranted,
       onInput: (event) {
         if (!_disposed && generation == _generation) _injector.inject(event);
       },
@@ -516,7 +634,10 @@ class HostController {
 
   void dispose() {
     _disposed = true;
-    unawaited(stop().whenComplete(_statusCtrl.close));
+    unawaited(stop().whenComplete(() {
+      _statusCtrl.close();
+      _fileEventCtrl.close();
+    }));
   }
 }
 

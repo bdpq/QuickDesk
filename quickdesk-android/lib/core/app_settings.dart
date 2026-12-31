@@ -113,6 +113,26 @@ class AppSettings {
     }
   }
 
+  static const _kDirectTouchMode = 'remote_direct_touch_mode';
+
+  /// 直接触摸模式（点哪点哪）偏好；默认关闭（触控板模式）。
+  static Future<bool> loadDirectTouchMode() async {
+    try {
+      return (await SharedPreferences.getInstance())
+              .getBool(_kDirectTouchMode) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> saveDirectTouchMode(bool enabled) async {
+    try {
+      await (await SharedPreferences.getInstance())
+          .setBool(_kDirectTouchMode, enabled);
+    } catch (_) {}
+  }
+
   static bool isSecureSignalingUrl(String value) {
     final uri = Uri.tryParse(value.trim());
     return uri != null && uri.scheme == 'wss' && uri.host.isNotEmpty &&
