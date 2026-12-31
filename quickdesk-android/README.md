@@ -1,9 +1,36 @@
 # quickdesk_android
 
 QuickDesk Android 客户端（Flutter）：主控（控制桌面端/其它设备）与被控（被桌面端控制）双向。
-代码覆盖 M1（主控跑通）、M2（主控完善）、M3（被控镜像）、M4（被控输入），待真机联调。
+已覆盖 M1（主控跑通）、M2（主控完善）、M3（被控镜像）、M4（被控输入），并已真机验证主控直连、被控输入和文件传输。
 
 技术方案见 [`docs/dev/Android客户端技术方案.md`](../docs/dev/Android客户端技术方案.md)。
+
+## 本 fork 修复与增强
+
+### 连接与局域网直连
+
+- 修复局域网直连 Windows 主机无画面：`lanAnswerSdp()` 过滤 answer SDP 中非私有 IPv4 的 ICE candidate（含 `::1`），避免主机 `ProcessTransportInfo` 私有地址校验失败后不返回 `m=video` offer；等待协商进入 stable 后再点火视频采集，补齐 `multiStream` 能力声明与握手日志。
+- 修复连接后卡在「认证中」/已连接无画面：预建文件传输 DataChannel 池（answer 之后、Stable 之前），避让 control 通道 SID，避免 `Failed to start SCTP transport` 与 DCEP OPEN 无法送达。
+- 解除输入授权错误对 `ClientResolution` 的误门控。
+
+### 被控端文件服务与权限
+
+- 实现 `quickdeskFileBrowserV1` 文件浏览器协议与 `quickdesk-file-browser` / `quickdesk-file-transfer-*` 通道：根目录与目录列表、8 KiB 分帧、最多 1024 条目、32 位十六进制目录令牌与过期拒绝、同名文件追加序号不覆盖。
+- 被控端声明 `fileTransfer quickdeskFileBrowserV1`，允许 `file` 角色（受权限上限与文件访问权限门控）；观看/预览仍禁止输入和文件操作。
+- 新增「允许访问所有文件」权限引导卡片：Android 11+ 申请 `MANAGE_EXTERNAL_STORAGE`，旧版申请读写存储权限；从系统设置返回后自动刷新授权状态。
+
+### 文件选择器、下载与落盘
+
+- 修复 Windows 主控下载安卓文件失败：系统文件选择器处于后台时不再直接回 `not_foreground`，改为 `PENDING` 阶段，自动 `moveToFront`/`startActivity` 回前台，并用高优先级通知兜底；回前台后继续弹选择器，超时回 `foreground_required`。
+- 被控会话保持亮屏（`FLAG_KEEP_SCREEN_ON`）。
+- 下载与接收文件经 MediaStore 发布到公共 `/sdcard/Download/QuickDesk/`；主控下载优先复用预建文件通道，发布失败回退私有暂存目录；接收文件发布成功后删除私有副本、失败保留兜底，重名自动追加 `(1)` 等后缀。
+
+### 输入与界面适配
+
+- 被控端无障碍点击优先命中坐标处的可点击节点并执行 `ACTION_CLICK`；无节点时退化为带 1px 位移的合成手势，并输出点击/手势诊断日志。
+- 主控端新增「直接触摸」模式（默认关闭、偏好持久化）：点哪点哪，放大后单指拖动平移画面，双击锁定第一击远端坐标，放大时显示提示。
+- 320dp 窄屏工具栏加入 32dp 紧凑「直接触摸」按钮，避免挤出更多菜单。
+- 修复退出安卓主控后 Windows 被控端锁屏问题：属于 Windows 本机设置，可在 `host_settings.json` 中设置 `"auto_lock_on_session_end": false`。
 
 ## 目录结构
 
@@ -24,6 +51,8 @@ lib/
 │   ├── host_session.dart        #   被控端会话状态机（Jingle responder + SPAKE2 Bob，两次协商）
 │   ├── datachannel_handler.dart #   event/control DataChannel（client/host 角色共用）
 │   ├── file_transfer.dart       #   文件传输（file_transfer.proto，独立 DataChannel）
+│   ├── host_file_browser.dart   #   被控端文件浏览器协议（quickdeskFileBrowserV1）
+│   ├── host_file_transfer.dart  #   被控端文件传输管理（上传目录/下载来源令牌）
 │   └── host_input.dart          #   被控端输入事件模型
 ├── controller/                  # UI：连接页/被控页/首页 + 触控/键码/剪贴板/统计/历史
 │   └── remote/                  #   远程桌面页（主页面/工具条/统计面板/传输弹层/光标）
@@ -96,7 +125,7 @@ flowchart LR
 
 在「被控」点「开启被控」，按提示开启无障碍服务、授权屏幕采集。首次成功注册后，设备 ID 和访问码会显示在本页。访问码默认遮挡，支持主动复制。输入默认使用无障碍服务，安装并授权 Shizuku 后可切换增强模式。
 
-展开「访问与安全」可停用或重新启用临时访问码、单独设置或移除固定密码、允许或关闭按 ID 申请。停止被控后可刷新临时码。也可选择最后一个客户端断开后自动刷新。若直接停止了仍有连接的被控端，会在下次启动时完成刷新。以上操作都不更改固定密码。申请默认关闭，开启后请保持被控端在线并在前台查看申请。为防止远端代替本机确认，已有设备连入时会暂时隐藏访问码、审批和设置，仍可断开或撤销信任。核实申请方、来源 IP、请求权限后再批准，可仅允许此次连接，也可同意不超过申请期限的信任。Android 被控端支持观看和控制，不提供文件服务。
+展开「访问与安全」可停用或重新启用临时访问码、单独设置或移除固定密码、允许或关闭按 ID 申请。停止被控后可刷新临时码。也可选择最后一个客户端断开后自动刷新。若直接停止了仍有连接的被控端，会在下次启动时完成刷新。以上操作都不更改固定密码。申请默认关闭，开启后请保持被控端在线并在前台查看申请。为防止远端代替本机确认，已有设备连入时会暂时隐藏访问码、审批和设置，仍可断开或撤销信任。核实申请方、来源 IP、请求权限后再批准，可仅允许此次连接，也可同意不超过申请期限的信任。Android 被控端支持观看、控制和文件传输；使用「仅传文件」前需在被控页开启「允许访问所有文件」权限。
 
 「受信任设备」可从被控页和账户设备页进入，支持查看权限、最后使用时间、到期时间和撤销。撤销会阻止新连接。需要结束当前会话时，请手动断开对应的已连接设备。信任凭据按服务器和目标隔离，存入系统保护的安全存储并随登录轮换；失效后须重新申请。
 

@@ -40,6 +40,40 @@ Use QuickDesk to reach your computer from a phone, help a teammate from a browse
   <a href="docs/image/screenshot_files.png">File manager</a>
 </p>
 
+## Fixes in this fork (bdpq)
+
+Current version `v4.5.0.4` (Android APK `versionCode 2028`, arm64). The Windows source is kept unchanged from upstream; every fix below is on the Android side, or is a local Windows setting:
+
+### Direct LAN and connection handshake
+
+- Fixed no-video on Android controller → Windows direct LAN sessions: `lanAnswerSdp()` filters non-private IPv4 ICE candidates (including `::1`) from the answer SDP, preventing the host's `ProcessTransportInfo` private-IPv4 whitelist check from failing and the host from never sending an `m=video` offer.
+- Video now starts only after the host offer/answer reaches stable; added `multiStream` capability declaration and negotiation logs, and removed the input-authorization error gate that blocked `ClientResolution`.
+- Pre-created the file-transfer DataChannel pool so Android does not create channels after Stable (where DCEP OPEN may never arrive), and avoided channel SID collisions or `Failed to start SCTP transport` that left sessions stuck at "Authenticating".
+
+### Android host file transfer
+
+- Implemented the `quickdeskFileBrowserV1` file-browser protocol and `quickdesk-file-browser` DataChannel: root/directory listing, paginated 8 KiB frames, token access with expiry rejection, directory/file token resolution, and no-overwrite naming with numeric suffixes.
+- Android hosts now advertise `fileTransfer quickdeskFileBrowserV1` and allow the `file` role (subject to the permission ceiling and file-access gate), enabling Windows's "Files only" mode and remote file manager browsing, upload, and download; view-only roles still block input and file operations.
+- Fixed Windows "Files only" showing "file access not enabled": added an "Allow all files access" permission card on the Android host page, using `MANAGE_EXTERNAL_STORAGE` on Android 11+ and legacy storage permissions on older releases, and refreshing permission state when the app resumes.
+
+### File picker and file storage
+
+- Fixed failed downloads when Windows controls Android: the system file picker is no longer rejected immediately when the Activity is in the background. It now uses a `PENDING` flow that brings the Activity to the front (`moveToFront`/`startActivity`), posts a high-priority notification that returns to the picker, and reports `foreground_required` on timeout; host sessions keep the screen on.
+- Unified file output: on Android 10+ files are published to the public `/sdcard/Download/QuickDesk/` via MediaStore with automatic `(1)` suffix deduplication; received files delete the private copy after a successful publish and keep it as a fallback if publishing fails.
+- Windows hosts save ordinary uploads to the current user's Desktop (`C:\Users\<user>\Desktop`), or to the directory selected in the remote file manager.
+
+### Input and UI adaptation
+
+- Android host accessibility taps now prefer clicking the clickable node at the coordinates via `ACTION_CLICK`, avoiding ROMs that accept a zero-length synthetic gesture without reporting a click; otherwise they fall back to a 1 px displaced gesture and write diagnostic logs.
+- Added a persistent "Direct touch" mode on the Android controller (off by default): tap where you point, single-finger pan when zoomed, second tap locks the first tap's remote coordinates, and a pan hint appears when zooming.
+- Added a compact 32 dp "Direct touch" button to the 320 dp narrow toolbar so the overflow menu is not pushed off-screen.
+- Android host sessions keep the screen awake, and uploads/downloads reuse pre-created file-transfer channels instead of creating them after the session stabilizes.
+
+### Notes
+
+- Windows host auto-lock after an Android controller disconnects can be disabled with `{"schema_version":1,"auto_lock_on_session_end":false}` in `C:\Users\<user>\AppData\Roaming\QuickDesk\host_settings.json`; this is a local Windows setting, not a Windows source change.
+- Verified with `flutter analyze` (no errors or warnings) and `flutter test` (269 tests passing, including file browser, file transfer, and received-file storage tests); APK 2028 was installed and verified on a physical device.
+
 ## Getting started
 
 ### Choose a client
@@ -54,7 +88,7 @@ Download the package for your operating system and processor from [GitHub Releas
 | [Web](WebClient/docs/设备接入与远控.md) | Open a deployed Web Client or host the [QuickDesk WebClient ZIP](https://github.com/barry-ran/QuickDesk/releases/latest) yourself | ✓ | — | ✓ |
 
 - **macOS hosts** need Screen Recording and Accessibility permissions. Follow the system prompts.
-- **Android hosts** require the accessibility service. Start hosting and approve screen capture on the phone. Shizuku is optional for enhanced input. Android hosts support viewing and control but do not serve files.
+- **Android hosts** require the accessibility service. Start hosting and approve screen capture on the phone. Shizuku is optional for enhanced input. Android hosts support viewing, control, and file transfer; before using Windows "Files only" or the file manager, enable "Allow all files access" on the Android host page.
 - **Browser users** can start a session without installing a desktop app. The Web Client is deployed separately from the signaling server's `/admin/` console.
 
 ### Make your first connection

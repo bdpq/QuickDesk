@@ -40,6 +40,40 @@
   <a href="docs/image/screenshot_files_zh.png">文件管理</a>
 </p>
 
+## 本仓库修复记录（bdpq fork）
+
+当前版本 `v4.5.0.4`（安卓 APK `versionCode 2028`，arm64）。Windows 端源码保持原版，以下修复均位于安卓端，或属于 Windows 本机配置：
+
+### 局域网直连与连接握手
+
+- 修复安卓主控局域网直连 Windows 无画面：`lanAnswerSdp()` 过滤 answer SDP 中非私有 IPv4 的 ICE candidate（包括 `::1`），避免主机 `ProcessTransportInfo` 私有 IPv4 白名单校验失败后不返回 `m=video` offer。
+- 调整视频点火时机：等待主机 offer/answer 进入 stable 后再启动采集，补齐 `multiStream` 能力声明与协商日志，并解除输入授权错误对 `ClientResolution` 的误门控。
+- 预建文件传输 DataChannel 池，修复 Android 会话 Stable 后新建通道 DCEP 不打开，以及通道抢占 SID 或 `Failed to start SCTP transport` 导致“已连接但卡在认证中”的问题。
+
+### 安卓被控端文件传输
+
+- 实现 `quickdeskFileBrowserV1` 文件浏览器协议与 `quickdesk-file-browser` DataChannel：根目录/目录浏览、分页分片、令牌访问与过期拒绝、目录/文件令牌解析、同名文件自动追加序号不覆盖。
+- 安卓被控端声明 `fileTransfer quickdeskFileBrowserV1` 并允许 `file` 角色（受权限上限和文件权限门控），支持 Windows「仅传文件」与远程文件管理器的浏览、上传、下载；仅观看角色仍禁止输入和文件操作。
+- 修复 Windows「仅传文件」提示“未开放文件访问”：安卓被控页新增「允许访问所有文件」权限引导卡片，Android 11+ 使用 `MANAGE_EXTERNAL_STORAGE`，旧版使用存储读写权限，并在返回应用时刷新授权状态。
+
+### 文件选择器与文件落盘
+
+- 修复 Windows 控制安卓下载文件失败：系统文件选择器在 Activity 后台被直接拒绝的问题改为 `PENDING` 流程，自动回前台（`moveToFront`/`startActivity`）、高优先级通知点击回前台并继续弹出选择器，超时明确提示 `foreground_required`；被控会话保持亮屏。
+- 上传/下载统一落盘：Android 10+ 经 MediaStore 发布到公共 `/sdcard/Download/QuickDesk/`，重名自动追加 `(1)` 等后缀；被控端接收文件发布成功后删除私有副本，失败时保留私有副本兜底。
+- Windows 被控端接收上传默认保存到当前用户桌面（`C:\Users\<用户>\Desktop`），若在远端文件管理器选中目录则保存到所选目录。
+
+### 输入与界面适配
+
+- 安卓被控端无障碍点击优先按坐标命中可点击节点执行 `ACTION_CLICK`，绕开部分 ROM 接受零长度合成手势但不上报点击的问题；无节点时退化为带 1px 位移的合成手势，并记录诊断日志。
+- 安卓主控端新增「直接触摸」模式（默认关闭，偏好持久化）：点哪点哪；放大后单指拖动平移画面；双击第二击锁定第一击远端坐标；放大时给出拖动提示。
+- 320dp 窄屏工具栏加入 32dp 紧凑「直接触摸」按钮，避免挤出更多菜单。
+- 安卓被控端宿主会话保持屏幕常亮；上传/下载使用预建文件传输通道，避免会话稳定后动态建通道失败。
+
+### 其他说明
+
+- 安卓主控退出后 Windows 被控端自动锁屏：可在 `C:\Users\<用户>\AppData\Roaming\QuickDesk\host_settings.json` 中写入 `{"schema_version":1,"auto_lock_on_session_end":false}` 关闭；这是 Windows 本地设置，未改动 Windows 源码。
+- 验证：`flutter analyze` 无 error/warning；`flutter test` 共 269 项通过（含文件浏览器、文件传输、接收文件落盘测试），APK 2028 已在真机安装并验证。
+
 ## 快速开始
 
 ### 选择客户端
@@ -54,7 +88,7 @@
 | [Web](WebClient/docs/设备接入与远控.md) | 打开已部署的网页，或下载 [QuickDesk WebClient 压缩包](https://github.com/barry-ran/QuickDesk/releases/latest) 自行部署 | ✓ | — | ✓ |
 
 - **macOS 被控**需要按系统提示允许屏幕录制和辅助功能。
-- **Android 被控**需要先启用无障碍服务，再点「开启被控」并同意屏幕采集。可选用 Shizuku 增强输入。手机作为被控端支持观看和控制，不提供文件服务。
+- **Android 被控**需要先启用无障碍服务，再点「开启被控」并同意屏幕采集。可选用 Shizuku 增强输入。作为被控端支持观看、控制和文件传输；使用 Windows「仅传文件」或文件管理器前，请在安卓被控页开启「允许访问所有文件」权限。
 - **浏览器**可直接发起连接。Web 主控页面与信令服务器的 `/admin/` 管理后台分开部署。
 
 ### 第一次连接
